@@ -10,7 +10,7 @@ jobs:
   ci:
     uses: LegionIO/.github/.github/workflows/ci.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
     with:
-      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"b63d079ecbaa4cdd80f5d96b1cbd1c5253ecc713"}}' || '{}' }}
+      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"278b52e7c307a0ee3b9b1d91a3532d9ea22f7156"}}' || '{}' }}
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main
@@ -18,7 +18,7 @@ jobs:
   security:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
     with:
-      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"b63d079ecbaa4cdd80f5d96b1cbd1c5253ecc713"}}' || '{}' }}
+      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"278b52e7c307a0ee3b9b1d91a3532d9ea22f7156"}}' || '{}' }}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main
