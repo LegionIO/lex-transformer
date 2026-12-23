@@ -1,17 +1,17 @@
 # frozen_string_literal: true
 
-require_relative 'base'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Static < Base
+        class Static < Legion::Extensions::Transformer::Engines::Base
           def name
             :static
           end
 
-          def render(template:, **)
+          def render(source = nil, _values = nil, template: source, **)
             template
           end
         end

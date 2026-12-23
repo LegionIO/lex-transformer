@@ -1,17 +1,17 @@
 # frozen_string_literal: true
 
-require_relative 'base'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Liquid < Base
+        class Liquid < Legion::Extensions::Transformer::Engines::Base
           def name
             :liquid
           end
 
-          def render(template:, payload:, **)
+          def render(source = nil, values = nil, template: source, payload: values, **)
             require 'liquid'
             liquid_template = ::Liquid::Template.parse(template)
             liquid_template.render(stringify_keys(payload))

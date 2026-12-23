@@ -5,12 +5,23 @@ require 'spec_helper'
 RSpec.describe Legion::Extensions::Transformer::Client do
   subject(:client) { described_class.new }
 
-  it 'renders trusted templates and returns only final chain output' do
-    result = client.transform_chain(payload: { name: 'world' }, steps: [
-                                      { transformation: '{"greeting":"hello <%= name %>"}' },
-                                      { transformation: '{"message":"<%= greeting %>!"}' }
-                                    ])
-    expect(result).to include(success: true, result: { message: 'hello world!' })
+  it 'returns accumulated context for transform_chain and only the final rendering for transform with steps' do
+    payload = { name: 'world' }
+    steps = [{ transformation: '{"greeting":"hello <%= name %>"}' }, { transformation: '{"message":"<%= greeting %>!"}' }]
+    result = client.transform_chain(payload: payload, steps: steps)
+    expect(result[:result]).to eq(name: 'world', greeting: 'hello world', message: 'hello world!', args: { message: 'hello world!' })
+    expect(client.transform(payload: payload, steps: steps)).to include(success: true, result: { message: 'hello world!' })
+    expect(payload).to eq(name: 'world')
+  end
+
+  it 'keeps the original context for an empty standalone chain and rejects an empty execution plan' do
+    expect(client.transform_chain(payload: { input: 1 }, steps: [])).to include(success: true, result: { input: 1 })
+    expect(client.transform(payload: { input: 1 }, steps: [])).to include(success: false)
+  end
+
+  it 'preserves plain text results for standalone templates and accepts text input' do
+    result = client.transform(transformation: 'name: {{name}}', payload: 'original text')
+    expect(result).to include(success: true, result: 'name: {{name}}')
   end
 
   it 'preserves business success fields without interpreting them as engine control results' do
@@ -53,9 +64,10 @@ RSpec.describe Legion::Extensions::Transformer::Client do
     expect(result).to include(success: false, error: 'Legion::JSON::ParseError')
   end
 
-  it 'rejects scalar JSONPath results before they can become a no-op success' do
-    result = client.transform(transformation: 'person.name', engine: :jsonpath, payload: { person: { name: 'Alice' } })
-    expect(result).to include(success: false)
+  it 'retains standalone JSONPath scalar results for original callers' do
+    payload = { person: { name: 'Alice', count: 200 } }
+    expect(client.transform(transformation: 'person.name', engine: :jsonpath, payload: payload)).to include(success: true, result: 'Alice')
+    expect(client.transform(transformation: 'person.count', engine: :jsonpath, payload: payload)).to include(success: true, result: 200)
   end
 
   it 'rejects mixed fanout output' do
@@ -127,7 +139,7 @@ RSpec.describe Legion::Extensions::Transformer::Client do
     end
 
     it 'does not reinterpret a missing definition as a direct transformation' do
-      expect(client.transform(name: 'absent', payload: {})).to include(success: false)
+      expect(client.transform(name: 'absent', payload: {})).to include(success: false, error: 'definition_not_found')
     end
   end
 end

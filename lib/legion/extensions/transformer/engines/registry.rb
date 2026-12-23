@@ -1,11 +1,6 @@
 # frozen_string_literal: true
 
-require_relative '../../transformer'
-require_relative 'erb'
-require_relative 'static'
-require_relative 'liquid'
-require_relative 'jsonpath'
-require_relative 'llm'
+require 'legion/extensions/transformer'
 
 module Legion
   module Extensions
@@ -13,34 +8,43 @@ module Legion
       module Engines
         class Registry
           class << self
-            def register(engine_class:)
+            def register(klass = nil, engine_class: klass, **)
               @engines ||= {}
               instance = engine_class.new
               @engines[instance.name.to_s] = instance
             end
 
-            def fetch(name:)
-              key = name.to_s
-              allowed = Legion::Settings[:extensions][:transformer][:allowed_engines]
-              unless allowed.is_a?(Hash) && allowed.values.all? { |value| [true, false].include?(value) }
-                raise ArgumentError, 'allowed_engines must be a Hash of Boolean grants'
-              end
-              raise ArgumentError, 'allowed_engines contains duplicate logical engine names' if allowed.keys.map(&:to_s).uniq.length != allowed.length
-
-              enabled = allowed.fetch(key.to_sym) { allowed[key] }
-              raise ArgumentError, "engine is not allowed: #{key}" unless enabled == true
-
-              if Legion::Settings[:extensions][:transformer][:trusted_engines].map(&:to_s).include?(key) &&
-                 !Legion::Settings[:extensions][:transformer][:allow_trusted_engines]
-                raise ArgumentError, "engine #{key} executes trusted code; enable allow_trusted_engines only for administrator-owned templates"
-              end
-
-              @engines.fetch(key) { raise ArgumentError, "Unknown engine: #{name}" }
+            def reset!
+              @engines = {}
             end
 
-            def detect(template:)
-              templated = template.is_a?(String) && Legion::Settings[:extensions][:transformer][:template_markers].any? { |marker| template.include?(marker) }
-              fetch(name: Legion::Settings[:extensions][:transformer][templated ? :template_engine : :default_engine])
+            def fetch(key = nil, name: key, **)
+              key = name.to_s
+              instance = @engines.fetch(key) { raise Legion::Extensions::Transformer::InvalidTransformation, "Unknown engine: #{name}" }
+              allowed = Legion::Extensions::Transformer.settings[:allowed_engines]
+              unless allowed.is_a?(Hash) && allowed.values.all? { |value| [true, false].include?(value) }
+                raise Legion::Extensions::Transformer::InvalidTransformation, 'allowed_engines must be a Hash of Boolean grants'
+              end
+              if allowed.keys.map(&:to_s).uniq.length != allowed.length
+                raise Legion::Extensions::Transformer::InvalidTransformation,
+                      'allowed_engines contains duplicate logical engine names'
+              end
+
+              enabled = allowed.fetch(key.to_sym) { allowed[key] }
+              raise Legion::Extensions::Transformer::InvalidTransformation, "engine is not allowed: #{key}" unless enabled == true
+
+              if Legion::Extensions::Transformer.settings[:trusted_engines].map(&:to_s).include?(key) &&
+                 Legion::Extensions::Transformer.settings[:allow_trusted_engines] != true
+                raise Legion::Extensions::Transformer::InvalidTransformation,
+                      "engine #{key} executes trusted code; enable allow_trusted_engines only for administrator-owned templates"
+              end
+
+              instance
+            end
+
+            def detect(source = nil, template: source, **)
+              templated = template.is_a?(String) && Legion::Extensions::Transformer.settings[:template_markers].any? { |marker| template.include?(marker) }
+              fetch(name: Legion::Extensions::Transformer.settings[templated ? :template_engine : :default_engine])
             end
           end
 

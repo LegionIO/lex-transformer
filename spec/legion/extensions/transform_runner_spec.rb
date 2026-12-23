@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'amq/protocol'
 require 'tmpdir'
 require 'sequel'
 require 'sequel/extensions/migration'
@@ -17,6 +18,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
 
   let(:target) { { function: 'deliver', runner_routing_key: 'test.receiver.deliver', runner_class: 'Test::Receiver' } }
   let(:received) { [] }
+  let(:published_headers) { [] }
 
   before(:context) do
     @directory = Dir.mktmpdir('transformer-tasks')
@@ -24,7 +26,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     migrations = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path, 'lib/legion/data/migrations')
     Sequel::Migrator.run(@database, migrations)
     Sequel::Model.db = @database
-    require 'legion/data/models/task'
+    %w[task extension runner function].each { |model| require "legion/data/models/#{model}" }
   end
 
   after(:context) do
@@ -36,8 +38,11 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     Legion::Transport::Connection.setup
     @channel = Legion::Transport::Connection.session.create_channel
     @queue = @channel.queue_declare_without_recording_topology('transformer-persisted-target')
-    @queue.bind('task', routing_key: 'test.receiver.deliver')
-    @queue.subscribe(manual_ack: false) { |_delivery, _properties, body| received << Legion::JSON.load(body) }
+    @queue.bind('test', routing_key: 'test.receiver.deliver')
+    @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
+      published_headers << properties.headers
+      received << Legion::JSON.load(body)
+    end
   end
 
   after do
@@ -47,24 +52,47 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
 
   around do |example|
     previous = Legion::Data::Connection.sequel
-    previous_dataset = Legion::Data::Model::Task.dataset
     Legion::Data::Connection.sequel = @database
-    Legion::Data::Model::Task.set_dataset(@database[:tasks])
-    @database[:tasks].delete
-    Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) { example.run }
+    Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
+      @database.transaction(rollback: :always, auto_savepoint: true) { example.run }
+    end
   ensure
     Legion::Data::Connection.sequel = previous
-    Legion::Data::Model::Task.set_dataset(previous_dataset)
   end
 
   def task_create(**values)
     Legion::Data::Model::Task.create({ status: 'transformer.queued' }.merge(values)).values
   end
 
+  it 'delivers function-backed tasks to generated and explicit routes on the registered extension exchange' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.runners.business.deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.custom.deliver')
+    task = task_create(function_id: action.id)
+    result = runner.transform(transformation: '{"x":1}', function_id: action.id, runner_id: receiver.id, task_id: task[:id],
+                              schema: { types: { x: Integer } }, relationship_id: 7)
+    expect(result).to include(success: true, args: { x: 1 }, task_id: task[:id], relationship_id: 7)
+    runner.send_task(function_id: action.id, runner_routing_key: 'lex.proof.custom.deliver', args: { y: 2 }, engine: 'static')
+    expect(received).to contain_exactly(include(args: { x: 1 }, runner_id: receiver.id, function: 'deliver'), include(args: { y: 2 }, engine: 'static'))
+    expect(published_headers.map { |headers| AMQ::Protocol::Table.encode(headers) }).to all(be_a(String))
+    expect(published_headers.first[:schema]).to eq(types: { x: 'Integer' })
+  end
+
+  it 'records scalar client output as a failed stage without dispatch' do
+    task = task_create
+    result = runner.transform(transformation: 'value', engine: :jsonpath, args: { value: 'plain text' }, task_id: task[:id], **target)
+    expect(result).to include(success: false, status: 'transformer.failed')
+    expect(Legion::Data::Model::Task[task[:id]].status).to eq('transformer.failed')
+    expect(received).to be_empty
+  end
+
   it 'creates distinct fanout children and directly publishes their own identities and arguments' do
     parent = task_create
     first = runner.transform(transformation: '[{"id":1},{"id":2}]', task_id: parent[:id], message_id: 'parent-message', **target)
-    children = @database[:tasks].where(parent_id: parent[:id]).order(:id).all
+    children = Legion::Data::Model::Task.where(parent_id: parent[:id]).order(:id).all.map(&:values)
     expect(first).to include(success: true, durable: false)
     expect(children.size).to eq(2)
     expect(children.map { |child| Legion::JSON.load(child[:function_args]) }).to eq([{ id: 1 }, { id: 2 }])
@@ -74,7 +102,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(received.map { |message| message[:task_id] }).to eq(children.map { |child| child[:id] })
     expect(received.map { |message| message[:message_id] }.uniq.size).to eq(2)
     expect(received.map { |message| message[:message_id] }).not_to include('parent-message')
-    expect(@database[:tasks].where(id: parent[:id]).get(:status)).to eq('task.multiplied')
+    expect(Legion::Data::Model::Task.where(id: parent[:id]).get(:status)).to eq('task.multiplied')
 
     second = runner.transform(transformation: '[{"id":3}]', task_id: parent[:id], **target)
     expect(second).to include(success: true, duplicate: true, status: 'task.multiplied')
@@ -155,7 +183,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     Legion::Settings.with_overlay(extensions: { transformer: { execution: { max_fanout: 1 } } }) do
       expect(runner.transform(transformation: '[{},{}]', task_id: task[:id], **target)).to include(success: false)
     end
-    expect(@database[:tasks].where(parent_id: task[:id]).count).to eq(0)
+    expect(Legion::Data::Model::Task.where(parent_id: task[:id]).count).to eq(0)
     expect(received).to be_empty
   end
 
@@ -166,7 +194,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
         .to raise_error(ArgumentError, 'fanout depth exceeds 1')
     end
     expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('transformer.queued')
-    expect(@database[:tasks].where(parent_id: task[:id]).count).to eq(0)
+    expect(Legion::Data::Model::Task.where(parent_id: task[:id]).count).to eq(0)
     expect(received).to be_empty
   end
 

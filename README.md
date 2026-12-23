@@ -1,6 +1,6 @@
 # lex-transformer
 
-Payload transformation for [LegionIO](https://github.com/LegionIO/LegionIO). The standalone client renders and validates data; the subscription stage uses the same client and forwards only the final output. Hash output dispatches one target; an Array of Hashes fans out into child tasks. Invalid JSON, scalar output, failed conditions, and invalid schemas never dispatch.
+Payload transformation for [LegionIO](https://github.com/LegionIO/LegionIO). The standalone client renders and validates data. The subscription stage forwards only the final output. A Hash dispatches one task and an Array of Hashes fans out into child tasks. Invalid JSON, scalar output, failed conditions, and invalid schemas never dispatch.
 
 ## Installation
 
@@ -8,7 +8,7 @@ Payload transformation for [LegionIO](https://github.com/LegionIO/LegionIO). The
 gem 'lex-transformer', '~> 0.4'
 ```
 
-Ruby 3.4+ is required. This release uses `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, `legion-transport >= 1.4.32`, and `lex-conditioner >= 0.4.0`. Deploy the coordinated foundation releases before this extension. CI pins the current Data and Conditioner companion PR revisions and uses released Transport. Standalone rendering does not start or require a database, broker, or LegionIO runtime. Actor mode requires LegionIO >= 1.9.53 for explicit trusted-internal stage admission.
+Ruby 3.4+ is required. This release uses `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, `legion-transport >= 1.4.32`, and `lex-conditioner >= 0.4.0`. Install Conditioner 0.4.0 before upgrading Transformer. PR checks pin Conditioner and resolve the foundation gems from RubyGems. Standalone rendering does not start or require a database, broker, or LegionIO runtime.
 
 ## Standalone client
 
@@ -26,26 +26,26 @@ result[:result]              # { greeting: 'hello' }
 result[:definition_version]  # SHA-256 revision of the executed transform
 ```
 
-`transform(payload:, transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil)` returns a Hash. Failures have `success: false`, a configured status, and an error/message or schema errors. Configuration and engine errors are logged. A definition with failed conditions returns the configured skipped status and the real Conditioner explanation. There is no condition bypass if Conditioner is missing or malformed.
+`transform(payload:, transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil)` returns a Hash. Standalone calls accept text input, plain text output and JSONPath scalars. Missing definitions return `error: 'definition_not_found'`. A failed condition returns `success: false`, `status: 'task.skipped'` and the Conditioner explanation. Malformed conditions and engine errors fail the call. Schema failures include `errors`.
 
 ### Chains
 
 ```ruby
-result = client.transform_chain(
-  payload: {},
-  steps: [
-    { transformation: '{"user":{"name":"Alice"}}' },
-    { transformation: 'user', engine: :jsonpath }
-  ]
-)
-result[:result] # { name: 'Alice' }
+steps = [
+  { transformation: '{"user":{"name":"Alice"}}' },
+  { transformation: 'user', engine: :jsonpath }
+]
+result = client.transform_chain(payload: { id: 1 }, steps: steps)
+result[:result] # { id: 1, user: { name: 'Alice' }, name: 'Alice', args: { name: 'Alice' } }
+
+client.transform(payload: { id: 1 }, steps: steps)[:result] # { name: 'Alice' }
 ```
 
-Each step sees previous Hash output merged into the accumulated context and the immediate output under `args`. Array output is available under `args` without replacing that context. A failed step stops the chain. The result is the **final output**, not the intermediate context. The runner accepts chains through `transform(steps: ...)`, using the same client orchestration; actor dispatch happens once, after the final step. A final Array produces one bounded fanout, not one dispatch per step.
+Each step receives the accumulated input, previous object fields and the immediate output in `args`. A failed step stops the chain. The runner's `transform_chain(steps:, **payload)` returns the accumulated fields at the top level without publishing. The actor uses `transform(steps:)` to dispatch only the final rendering. A final Array generates a single bounded fanout.
 
 ## Settings and named definitions
 
-Configuration lives at `extensions.transformer`. `default_settings` is defined directly on `Legion::Extensions::Transformer` in `transformer.rb`. Framework runners and actors use their automatically injected `settings` helper; standalone components read `Legion::Settings[:extensions][:transformer]` directly. Defaults register at startup, not during reads. There is no extension-specific settings helper. User configuration and request overlays remain live:
+Configure `extensions.transformer` through Legion Settings. The extension registers its defaults at startup. The SDK and host read the same live settings and request overlays. The following example defines a conditional notification.
 
 ```json
 {
@@ -71,12 +71,12 @@ Configuration lives at `extensions.transformer`. `default_settings` is defined d
 client.transform(name: 'notify', payload: { allowed: true })
 ```
 
-Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, `conditions`, or `steps`. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. The old `lex-transformer.definitions` namespace is no longer read.
+Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, `conditions`, or `steps`. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. Existing `lex-transformer.definitions` entries remain available. An entry in `extensions.transformer.definitions` wins when both define the same name.
 
 | Setting | Default | Purpose |
 |---|---|---|
 | `definitions` | `{}` | Named transformation configuration |
-| `allowed_engines` | `{static: true, erb: true, liquid: true, jsonpath: true, llm: true}` | Boolean grants; explicit `false` disables an inherited engine |
+| `allowed_engines` | `{static: true, erb: true, liquid: true, jsonpath: true, llm: true}` | Boolean grants. Explicit `false` disables an inherited engine |
 | `default_engine` | `static` | Non-template auto-detection |
 | `template_engine` | `erb` | Auto-detection when a template marker appears |
 | `template_markers` | `<%`, `%>` | Marker strings |
@@ -84,52 +84,54 @@ Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, 
 | `allow_trusted_engines` | `false` | Administrator-controlled trusted-code opt-in |
 | `llm.max_retries` | `1` | Retries after transient errors/invalid JSON |
 | `llm.retry_delay_seconds` | `1` | Delay between LLM retries |
-| `llm.caller` | `{extension: 'lex-transformer', mode: 'transform'}` | Default LLM attribution |
+| `llm.caller` | `{extension: 'lex-transformer', mode: :transform}` | Default LLM attribution |
 | `execution.max_fanout` | `1000` | Local admission limit on output and child count |
 | `execution.max_depth` | `100` | Local admission limit on task/child depth |
 
-Depth and fanout limits are dynamic local policy under `extensions.transformer.execution`. The subscription queue is fixed at `task.transform`, not a setting. Task statuses, message types, metadata fields and routes are immutable wire identities owned by `Legion::Transport::Task::Protocol`; the transform route is always `task.subtask.transform`. Strict publication policy belongs to `transport.task_publication`. Settings are process-local, not distributed state: changing local policy cannot rename persisted statuses.
+Depth and fanout limits are local policy. The fixed `task.transform` queue on the `task` exchange receives `task.subtask.transform` and the original `task.conditioner.succeeded` route. Task statuses and metadata use `Legion::Transport::Task::Protocol`.
 
-Engine grants must be Boolean values, not strings or additive arrays. Set unwanted engine keys to `false`; omission retains their inherited setting. Use symbol keys in Ruby overlays (Legion JSON configuration is already symbolized). Duplicate string/symbol spellings are rejected rather than allowing an inherited grant to shadow a denial. Restrictive request overlays therefore work without changing Legion Settings' established additive-array semantics.
+Use Boolean engine grants. An explicit `false` disables an inherited grant. Duplicate string and symbol spellings of a key are rejected.
 
 ## Engines and trust boundary
 
 | Engine | Behavior |
 |---|---|
-| `static` | JSON text or a Ruby Hash/Array passed through to validation |
-| `erb` | Ruby execution through Tilt; **trusted administrator-owned templates only** |
-| `liquid` | Liquid template rendering; install `liquid` to enable |
-| `jsonpath` | Dot-path extraction, including numeric array indexes; final output must still be a Hash/Array of Hashes |
-| `llm` | `Legion::LLM.chat` or structured output; requires a started `legion-llm` |
+| `static` | Plain text, JSON or a Ruby Hash/Array |
+| `erb` | Tilt rendering for administrator-owned templates only |
+| `liquid` | Liquid templates require the `liquid` gem |
+| `jsonpath` | Dot-path extraction with numeric array indexes and standalone scalar results |
+| `llm` | Chat or structured output through a running `legion-llm` |
 
-Engine methods return data or raise an exception; payload fields such as `success: false` remain ordinary business data. Only the outer client result's `success` field controls transformation outcome.
+Ruby callers can continue to use `Registry.register(CustomEngine)`, `Registry.fetch(:static)`, `Registry.detect(template)`, `Registry.reset!`, `Definitions.fetch(name)` and `Definitions.merge_options(definition, **overrides)`. The registry lives in `Legion::Extensions::Transformer::Engines` and definitions in `Legion::Extensions::Transformer`.
 
-ERB is **not sandboxed**. An allowlist is a configuration boundary, not a Ruby security sandbox. Do not let untrusted input select, supply, or modify ERB templates, definition settings, or trusted-engine policy. When explicitly enabled, ERB can execute arbitrary code and access process resources. Tilt-compatible, non-keyword input names are available as locals. The reserved `payload` local exposes the complete original input Hash, including transport headers and keys that cannot be Ruby variables, for example `payload[:"x-legion-version"]`. Referenced `settings`, `crypt`, and `cache` modules are exposed when loaded, and `task` is a plain task-values Hash when a task exists. Use Static, Liquid, or JSONPath for untrusted data transformations.
+Register custom engines and enable their names in `allowed_engines`. The client supports `render(template, payload, **options)` and `render(template:, payload:, **options)`. It determines the signature before making a single call. A Ruby engine can raise or return a failure Hash with `success: false` and `error`. Rendered JSON containing `success: false` stays business data.
 
-LLM engine options include `model`, `provider`, `temperature`, `system_prompt`, `caller`, `structured`, `schema`, `max_retries`, and `retry_delay_seconds`. Only transient network/timeout and invalid-JSON errors retry. Permanent provider errors are logged and surfaced. JSON parsing uses Legion JSON throughout; output validation applies equally to every engine.
+ERB executes arbitrary Ruby. Only enable `allow_trusted_engines` for administrator-owned templates. Valid Ruby identifiers become locals. The reserved `payload` local exposes the complete original Hash, including entries such as `payload[:"x-legion-version"]`. Referenced `settings`, `crypt` and `cache` modules are available when loaded. A referenced `task` is a plain Hash when the row exists.
+
+Choose `engine: :llm` explicitly. The LLM engine accepts `model`, `provider`, `temperature`, `system_prompt`, `caller`, `structured`, `schema`, `max_retries` and `retry_delay_seconds`. Use `engine_options: { structured: true, schema: schema }` to request structured output. Only transient failures or invalid JSON trigger bounded retries. Original positional calls return the established `timeout` or `invalid_json` error. Direct keyword calls raise the underlying exception.
 
 ## Schema boundary
 
-This is a field/type validator, **not a complete JSON Schema implementation**. Supported forms are `required_keys`/`types` and the equivalent JSON-style `required`/`properties.<field>.type`. Every object in a fanout is checked. A missing required field or wrong type returns `transformer.validation_failed`.
+The validator checks required fields and types. Supported forms are `required_keys`/`types` and the equivalent JSON-style `required`/`properties.<field>.type`. Every object in a fanout is checked. A missing required field or wrong type returns `transformer.validation_failed`.
 
-Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `object`/`hash`, `array`, and `null`/`nilclass`; Ruby classes such as `String`, `Integer`, `Hash`, and `Numeric` also work. Names are case-insensitive. Unsupported types fail clearly rather than silently disabling checks.
+Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `object`/`hash`, `array`, and `null`/`nilclass`. Ruby classes such as `String`, `Integer`, `Hash`, and `Numeric` also work. Names are case-insensitive. Unsupported types fail clearly rather than silently disabling checks.
 
 ## Runtime handoff
 
-The actor is an orchestration stage (`use_runner? false`): it does not execute or complete the eventual target runner. It accepts the same transform/chain arguments plus canonical task metadata. Business data belongs in `args`; transformed values cannot overwrite routing, policy identity, or lineage.
+The actor uses `transform` to publish a task for the target runner. Its success response contains both `args` and `result`. Transformed business fields remain in `args` and cannot overwrite routing, identity or lineage. Ruby callers can still invoke `render_transformation`, `dispatch_transformed`, `dispatch_multiplied` and `send_task` directly. The host exposes only the two transformation entry points.
 
 - A persisted single-output task retains its original `task_id`, parent/master lineage, policy context, schema, engine options, schedule/occurrence, correlation and definition revision.
 - The stage updates the ordinary Task model with `task.queued`, JSON-serialized `function_args` and the outgoing `payload`, then publishes directly with `publish!`. Rendering and validation failures update the task status and JSON-serialized `results` without publishing.
 - Fanout creates one ordinary Task model per child with distinct task and message identities, serialized child arguments, `parent_id` pointing to the transform task, and preserved master lineage. Each child is published directly. After all publications succeed, the parent becomes `task.multiplied`, denoting handoff rather than completion of child effects. Child IDs are created here because downstream actors default to `generate_task? false`.
-- Cancelled, terminal, or already-running tasks are not dispatched again, including legacy `running` and completed status names. Previously completed deliveries return successful duplicate outcomes without rewriting the task. Child depth/fanout bounds are checked before child creation; execution deadline policy is not enforced.
+- Cancelled, terminal, or already-running tasks are not dispatched again, including legacy `running` and completed status names. Previously completed deliveries return successful duplicate outcomes without rewriting the task. Child depth and fanout limits are checked before creation.
 - Publication rejection raises. Task rows and broker publication are not an atomic operation: interrupted fanout may leave some children published, and redelivery may repeat work. There is no transactional outbox, execution lease, recorded-transformation replay, or exactly-once guarantee. Responses report `durable: false` even when Task rows are stored.
-- Without connected Data/task storage, publication still uses `publish!`. An explicit `function` and full `runner_routing_key` are required when no database-backed `function_id` can be resolved. The latter is the canonical `<extension>.<runner>.<function>` target route and is forwarded unchanged.
+- Without connected Data/task storage, publication still uses `publish!`. An explicit `function` and full `runner_routing_key` are required when no database-backed `function_id` can be resolved. Use the full registered route, for example `lex.proof.runners.business.deliver` on exchange `lex.proof`. The original `<exchange>.<queue>.<function>` form also works.
 
-The runtime assumes consumer prefetch 1. Persistence uses real Task model `create`/`update` operations; there is no separate task-execution persistence API.
+The runtime assumes consumer prefetch 1. Persistence uses the Task model's `create` and `update` methods.
 
 ## Development
 
-Guarded companion Gemfile paths prefer `.ci-dependencies/<repo>`, then existing sibling extension or workspace gem checkouts. They do not change installed-gem behavior or use Git URLs. Release gates:
+Guarded companion Gemfile paths prefer `.ci-dependencies/<repo>`, then existing sibling extension or workspace gem checkouts. Run the complete checks from the repository root.
 
 ```bash
 bundle exec rubocop -A

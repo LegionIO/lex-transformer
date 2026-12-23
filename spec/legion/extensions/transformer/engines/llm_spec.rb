@@ -15,6 +15,17 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Llm do
     allow(provider).to receive(:started?).and_return(true)
   end
 
+  it 'keeps positional failures self-contained across subsequent calls' do
+    allow(provider).to receive(:chat).and_return(response.new('invalid'))
+    expect(engine.render('Transform', {}, max_retries: 0)).to eq(success: false, error: 'invalid_json', raw: 'invalid', message: 'max retries exhausted')
+    allow(provider).to receive(:chat).and_raise(Timeout::Error)
+    expect(engine.render('Transform', {}, max_retries: 0)).to eq(success: false, error: 'timeout', message: 'max retries exhausted')
+    allow(provider).to receive(:chat).and_raise(StandardError, 'provider error')
+    expect(engine.render('Transform', {})).to eq(success: false, error: 'StandardError', message: 'provider error')
+    allow(provider).to receive(:chat).and_raise(RuntimeError, 'authentication failed')
+    expect { engine.render('Transform', {}) }.to raise_error(RuntimeError, 'authentication failed')
+  end
+
   it 'recovers from a transient timeout within the configured retry bound' do
     calls = 0
     allow(provider).to receive(:chat) do

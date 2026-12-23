@@ -12,6 +12,22 @@ RSpec.describe Legion::Extensions::Transformer::Definitions do
     end
   end
 
+  it 'accepts legacy names and option overrides, preferring canonical definitions for duplicate names' do
+    original = { 'engine' => 'static', 'transformation' => '{"old":true}', 'engine_options' => { 'model' => 'initial', 'temperature' => 0.1 } }
+    config = { 'lex-transformer' => { 'definitions' => { 'original' => original, 'notice' => original } },
+               extensions: { transformer: { definitions: { notice: { transformation: '{"new":true}' } } } } }
+    Legion::Settings.with_overlay(config) do
+      entry = described_class.fetch('original')
+      expect(entry).to include(engine: :static, engine_options: { model: 'initial', temperature: 0.1 })
+      expect(described_class.merge_options(entry, model: 'override')).to eq(model: 'override', temperature: 0.1)
+      expect(entry[:engine_options][:model]).to eq('initial')
+      expect(described_class.names).to contain_exactly('original', :notice)
+      expect(described_class.fetch(:notice)).to include(transformation: '{"new":true}', engine_options: {})
+      client = Legion::Extensions::Transformer::Client.new
+      expect(client.transform(name: 'original', payload: {})).to include(success: true, result: { old: true })
+    end
+  end
+
   it 'does not hide a malformed definitions configuration' do
     Legion::Settings.with_overlay(extensions: { transformer: { definitions: 'invalid' } }) do
       expect { described_class.fetch(name: 'notice') }.to raise_error(ArgumentError, /must be a Hash/)

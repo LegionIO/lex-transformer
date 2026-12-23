@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/transformer'
+
 module Legion
   module Extensions
     module Transformer
@@ -13,20 +15,15 @@ module Legion
           }.freeze
 
           class << self
-            def validate(schema:, data:)
+            def validate(schema:, data:, **)
               return { valid: true } if schema.nil?
-              raise ArgumentError, 'schema must be a Hash' unless schema.is_a?(Hash)
+              raise Legion::Extensions::Transformer::InvalidTransformation, 'schema must be a Hash' unless schema.is_a?(Hash)
 
               normalized = schema.transform_keys(&:to_sym)
               required = normalized.fetch(:required_keys) { normalized.fetch(:required, []) }
-              types = normalized.fetch(:types, {}).transform_keys(&:to_s)
-              normalized.fetch(:properties, {}).each do |key, property|
-                type = property[:type] || property['type']
-                types[key.to_s] = type if type
-              end
-              raise ArgumentError, 'required keys must be an Array' unless required.is_a?(Array)
+              raise Legion::Extensions::Transformer::InvalidTransformation, 'required keys must be an Array' unless required.is_a?(Array)
 
-              resolved = types.transform_values { |type| resolve_type(type: type) }
+              resolved = schema_types(schema: normalized)
               errors = []
               items = data.is_a?(Array) ? data : [data]
               items.each_with_index do |item, index|
@@ -37,6 +34,22 @@ module Legion
             end
 
             private
+
+            def schema_types(schema:)
+              types = schema.fetch(:types, {})
+              properties = schema.fetch(:properties, {})
+              raise Legion::Extensions::Transformer::InvalidTransformation, 'schema types must be a Hash' unless types.is_a?(Hash)
+              raise Legion::Extensions::Transformer::InvalidTransformation, 'schema properties must be a Hash' unless properties.is_a?(Hash)
+
+              types = types.transform_keys(&:to_s)
+              properties.each do |key, property|
+                raise Legion::Extensions::Transformer::InvalidTransformation, "invalid schema for #{key}" unless property.is_a?(Hash)
+
+                type = property[:type] || property['type']
+                types[key.to_s] = type if type
+              end
+              types.transform_values { |type| resolve_type(type: type) }
+            end
 
             def validate_item(data:, required:, types:, prefix:)
               return ["#{prefix}expected an object"] unless data.is_a?(Hash)
@@ -54,7 +67,7 @@ module Legion
             end
 
             def resolve_type(type:)
-              TYPES.fetch(type.to_s.downcase) { raise ArgumentError, "unsupported schema type: #{type}" }
+              TYPES.fetch(type.to_s.downcase) { raise Legion::Extensions::Transformer::InvalidTransformation, "unsupported schema type: #{type}" }
             end
           end
         end

@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
+require 'amq/protocol'
 require 'legion/extensions/transformer/runners/transform'
 require 'legion/transport/exchanges/task'
 
@@ -14,13 +15,17 @@ RSpec.describe 'Transformer stage publication' do
 
   let(:target) { { function: 'deliver', runner_routing_key: 'test.receiver.deliver', runner_class: 'Test::Receiver' } }
   let(:received) { [] }
+  let(:published_headers) { [] }
 
   before do
     Legion::Transport::Connection.setup
     @channel = Legion::Transport::Connection.session.create_channel
     @queue = @channel.queue_declare_without_recording_topology('transformer-test-target')
-    @queue.bind('task', routing_key: 'test.receiver.deliver')
-    @queue.subscribe(manual_ack: false) { |_delivery, _properties, body| received << Legion::JSON.load(body) }
+    @queue.bind('test', routing_key: 'test.receiver.deliver')
+    @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
+      published_headers << properties.headers
+      received << Legion::JSON.load(body)
+    end
   end
 
   after do
@@ -30,6 +35,44 @@ RSpec.describe 'Transformer stage publication' do
 
   around do |example|
     Legion::Settings.with_overlay(data: { connected: false }, transport: { messages: { encrypt: false } }) { example.run }
+  end
+
+  it 'encodes class-based schemas in real AMQP table headers without changing caller options' do
+    schema = { types: { id: Integer, name: String } }
+    options = { schema: { types: { id: Integer } } }
+    runner.transform(transformation: '{"id":2,"name":"Ada"}', schema: schema, engine_options: options, **target)
+    expect(published_headers.size).to eq(1)
+    expect(AMQ::Protocol::Table.encode(published_headers.first)).not_to be_empty
+    expect(published_headers.first[:schema]).to eq(types: { id: 'Integer', name: 'String' })
+    expect(received.first[:engine_options]).to eq(schema: { types: { id: 'Integer' } })
+    expect(schema[:types][:id]).to equal(Integer)
+    expect(options[:schema][:types][:id]).to equal(Integer)
+  end
+
+  it 'dispatches a disconnected generated route on the full nested exchange' do
+    @queue.bind('lex.proof.nested', routing_key: 'lex.proof.nested.runners.business.deliver')
+    runner.transform(transformation: '{"deliver":true}', function: 'deliver',
+                     runner_routing_key: 'lex.proof.nested.runners.business.deliver')
+    expect(received).to contain_exactly(include(args: { deliver: true }))
+  end
+
+  it 'retains the public Ruby methods and keeps dispatch helpers out of runner discovery' do
+    runner_module = Legion::Extensions::Transformer::Runners::Transform
+    expect(runner_module.public_instance_methods(false)).to contain_exactly(:transform, :transform_chain)
+    expect(runner.render_transformation('{"name":"<%= name %>"}', { name: 'Ada' })).to eq(name: 'Ada')
+    runner.dispatch_transformed(target.merge(args: { value: 1 }))
+    runner.dispatch_multiplied(target.merge(args: [{ value: 2 }, { value: 3 }]))
+    runner.send_task(**target, args: { value: 4 }, engine: 'static')
+    expect(received.map { |message| message[:args] }).to eq([{ value: 1 }, { value: 2 }, { value: 3 }, { value: 4 }])
+    expect(received.last).to include(engine: 'static')
+  end
+
+  it 'returns accumulated data without publishing from transform_chain' do
+    result = runner.transform_chain(steps: [{ transformation: '{"value":1}' }, { transformation: '{"final":<%= value + 1 %>}' }], task_id: 3)
+    expect(result).to include(success: true, task_id: 3, value: 1, final: 2, args: { final: 2 })
+    failed = runner.transform_chain(steps: [{ transformation: '{}', schema: { required: ['missing'] } }])
+    expect(failed).to include(success: false, status: 'transformer.validation_failed')
+    expect(received).to be_empty
   end
 
   it 'publishes only the final chain output through the real transport' do
