@@ -19,8 +19,8 @@ module Legion
 
           def render(*args, template: nil, payload: nil, **opts)
             raise ArgumentError, 'provide the prompt and payload together' unless args.empty? || args.size == 2
-            # The standalone gem also works without the optional legion-llm runtime.
-            raise 'Legion::LLM is not available or not started' unless defined?(Legion::LLM) && Legion::LLM.started?
+            # A prompt or version file can define the namespace before the optional runtime loads.
+            raise 'Legion::LLM is not available or not started' unless defined?(Legion::LLM.started?) && Legion::LLM.started?
 
             template, payload = args unless args.empty?
             legacy = Legion::Settings[:'lex-transformer']

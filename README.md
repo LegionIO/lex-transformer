@@ -110,6 +110,8 @@ ERB executes arbitrary Ruby. Only enable `allow_trusted_engines` for administrat
 
 Choose `engine: :llm` explicitly. The LLM engine accepts `model`, `provider`, `temperature`, `system_prompt`, `caller`, `structured`, `schema`, `max_retries` and `retry_delay_seconds`. Use `engine_options: { structured: true, schema: schema }` to request structured output. Only transient failures or invalid JSON trigger bounded retries. Original positional calls return the established `timeout` or `invalid_json` error. Direct keyword calls raise the underlying exception.
 
+The host owns LLM startup. An absent, partially loaded or stopped runtime raises `RuntimeError` before the first provider call. Once the host starts it, the same client can use the engine. Other engines remain available throughout.
+
 ## Schema boundary
 
 The validator checks required fields and types. Supported forms are `required_keys`/`types` and the equivalent JSON-style `required`/`properties.<field>.type`. Every object in a fanout is checked. A missing required field or wrong type returns `transformer.validation_failed`.

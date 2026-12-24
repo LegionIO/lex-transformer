@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.1] - 2026-12-24
+
+### Fixed
+- Report the optional LLM as unavailable when only its namespace has loaded. The same client can transform after startup. Errors raised inside the runtime still propagate.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
