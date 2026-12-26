@@ -23,6 +23,20 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Registry do
     expect(local.fetch(name: :static).name).to eq(:static)
   end
 
+  it 'rejects trusted engine settings that are not an Array' do
+    Legion::Settings.with_overlay(extensions: { transformer: { trusted_engines: 'erb' } }) do
+      expect { described_class.fetch(:static) }
+        .to raise_error(Legion::Extensions::Transformer::InvalidTransformation, /trusted_engines must be an Array/)
+    end
+  end
+
+  it 'rejects template marker settings that are not an Array' do
+    Legion::Settings.with_overlay(extensions: { transformer: { template_markers: '<%>' } }) do
+      expect { described_class.detect('<%= value %>') }
+        .to raise_error(Legion::Extensions::Transformer::InvalidTransformation, /template_markers must be an Array/)
+    end
+  end
+
   context 'with externally implemented engines' do
     let(:client) { Legion::Extensions::Transformer::Client.new }
 

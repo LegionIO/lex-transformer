@@ -80,6 +80,18 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(published_headers.map { |headers| AMQ::Protocol::Table.encode(headers) }).to all(be_a(String))
     expect(published_headers.first[:schema]).to eq(types: { x: 'Integer' })
   end
+  it 'uses the registered route when a function target also carries the legacy runner route' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.runners.business.deliver')
+
+    runner.send_task(function_id: action.id, runner_routing_key: 'lex.proof.business.deliver',
+                     args: { value: 3 }, engine: 'static')
+
+    expect(received).to contain_exactly(include(args: { value: 3 }, function: 'deliver'))
+  end
 
   it 'records scalar client output as a failed stage without dispatch' do
     task = task_create

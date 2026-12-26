@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.2] - 2026-12-26
+
+### Fixed
+- Prefer the registered destination route when dispatch metadata also carries Tasker's legacy runner routing key, avoiding unroutable task handoffs.
+- Reject non-Array `trusted_engines` and `template_markers` settings with `InvalidTransformation` instead of deferring configuration errors to task retry handling.
+
 ## [0.4.1] - 2026-12-24
 
 ### Fixed

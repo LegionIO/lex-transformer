@@ -11,10 +11,13 @@ module Legion
           class Message < Legion::Transport::Messages::Dynamic
             def routing_key
               return @options[:routing_key] if @options[:routing_key]
-              return @options[:runner_routing_key] if @options[:runner_routing_key]
 
               prefix = function.runner.values[:routing_key]
-              prefix.to_s.empty? ? super : "#{prefix}.#{function.values[:name]}"
+              return "#{prefix}.#{function.values[:name]}" unless prefix.to_s.empty?
+
+              return @options[:runner_routing_key] if @options[:runner_routing_key]
+
+              super
             end
           end
         end

@@ -33,7 +33,11 @@ module Legion
               enabled = allowed.fetch(key.to_sym) { allowed[key] }
               raise Legion::Extensions::Transformer::InvalidTransformation, "engine is not allowed: #{key}" unless enabled == true
 
-              if Legion::Extensions::Transformer.settings[:trusted_engines].map(&:to_s).include?(key) &&
+              trusted_engines = Legion::Extensions::Transformer.settings[:trusted_engines]
+              unless trusted_engines.is_a?(Array)
+                raise Legion::Extensions::Transformer::InvalidTransformation, 'trusted_engines must be an Array of engine names'
+              end
+              if trusted_engines.map(&:to_s).include?(key) &&
                  Legion::Extensions::Transformer.settings[:allow_trusted_engines] != true
                 raise Legion::Extensions::Transformer::InvalidTransformation,
                       "engine #{key} executes trusted code; enable allow_trusted_engines only for administrator-owned templates"
@@ -43,7 +47,10 @@ module Legion
             end
 
             def detect(source = nil, template: source, **)
-              templated = template.is_a?(String) && Legion::Extensions::Transformer.settings[:template_markers].any? { |marker| template.include?(marker) }
+              markers = Legion::Extensions::Transformer.settings[:template_markers]
+              raise Legion::Extensions::Transformer::InvalidTransformation, 'template_markers must be an Array of strings' unless markers.is_a?(Array)
+
+              templated = template.is_a?(String) && markers.any? { |marker| template.include?(marker) }
               fetch(name: Legion::Extensions::Transformer.settings[templated ? :template_engine : :default_engine])
             end
           end
