@@ -1,18 +1,18 @@
 # frozen_string_literal: true
 
-require_relative 'base'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Jsonpath < Base
+        class Jsonpath < Legion::Extensions::Transformer::Engines::Base
           def name
             :jsonpath
           end
 
-          def render(expression, payload, **_opts)
-            extract(expression, payload)
+          def render(source = nil, values = nil, template: source, payload: values, **)
+            extract(template, payload)
           end
 
           private

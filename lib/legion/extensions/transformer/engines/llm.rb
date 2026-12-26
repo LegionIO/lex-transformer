@@ -1,151 +1,98 @@
 # frozen_string_literal: true
 
 require 'timeout'
-require_relative 'base'
+require 'legion/json'
+require 'legion/settings'
+require 'legion/logging'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Llm < Base
-          AUTH_ERRORS = /auth|credentials|forbidden|api.key|unauthorized/i
-          RETRY_SLEEP = 1
+        class Llm < Legion::Extensions::Transformer::Engines::Base
+          include Legion::Logging::Helper
 
           def name
             :llm
           end
 
-          def render(prompt, payload, **opts)
-            raise 'Legion::LLM is not available or not started' unless llm_available?
+          def render(*args, template: nil, payload: nil, **opts)
+            raise ArgumentError, 'provide the prompt and payload together' unless args.empty? || args.size == 2
+            # A prompt or version file can define the namespace before the optional runtime loads.
+            raise 'Legion::LLM is not available or not started' unless defined?(Legion::LLM.started?) && Legion::LLM.started?
 
-            @last_raw = nil
-            resolved = resolve_options(opts)
-            max_retries = resolved.delete(:max_retries)
-            attempts = 0
+            template, payload = args unless args.empty?
+            legacy = Legion::Settings[:'lex-transformer']
+            previous = legacy && (legacy[:llm] || legacy['llm'])
+            options = Legion::Extensions::Transformer.settings.fetch(:llm).merge(previous.to_h.transform_keys(&:to_sym)).merge(opts)
+            retries = Integer(options.fetch(:max_retries), exception: false)
+            raise Legion::Extensions::Transformer::InvalidTransformation, 'max_retries must be a nonnegative integer' unless retries && !retries.negative?
 
-            loop do
-              result = attempt_render(prompt, payload, resolved, attempts)
-              return result unless result == :retry
-
-              attempts += 1
-              return build_failure if attempts > max_retries
-
-              sleep(RETRY_SLEEP)
-            end
+            generate(prompt: template, payload: payload, options: options, retries: retries, raise_errors: args.empty?)
           end
 
           private
 
-          def llm_available?
-            defined?(Legion::LLM) && Legion::LLM.respond_to?(:started?) && Legion::LLM.started?
-          end
+          def generate(prompt:, payload:, options:, retries:, raise_errors:)
+            (0..retries).each do |attempt|
+              content = extract_response(chat: call_llm(prompt: prompt, payload: payload, opts: options, attempt: attempt))
+              Legion::JSON.load(content)
+              return content
+            rescue Timeout::Error, IOError, Errno::ECONNREFUSED, Errno::ECONNRESET, Legion::JSON::ParseError => e
+              handle_exception(e, level: :warn, handled: attempt < retries || !raise_errors, operation: 'transformer.llm.render')
+              if attempt == retries
+                raise if raise_errors
 
-          def resolve_options(opts)
-            defaults = settings_defaults
-            resolved = defaults.merge(opts)
-            resolved[:max_retries] = (resolved[:max_retries] || 1).to_i
-            resolved
-          end
+                failure = { success: false, error: 'timeout', message: 'max retries exhausted' }
+                return e.is_a?(Legion::JSON::ParseError) ? failure.merge(error: 'invalid_json', raw: content) : failure
+              end
+              sleep(options.fetch(:retry_delay_seconds))
+            rescue StandardError => e
+              # Positional callers historically receive ordinary provider failures as a Hash.
+              raise unless e.instance_of?(StandardError) || e.instance_of?(RuntimeError)
 
-          def settings_defaults
-            return {} unless defined?(Legion::Settings)
+              propagate = raise_errors || e.message.match?(/auth|credentials|forbidden|api.key|unauthorized/i)
+              handle_exception(e, level: :error, handled: !propagate, operation: 'transformer.llm.render')
+              raise if propagate
 
-            settings = begin
-              Legion::Settings.dig('lex-transformer', 'llm')
-            rescue StandardError => _e
-              nil
+              return { success: false, error: e.class.name, message: e.message }
             end
-            return {} unless settings.is_a?(Hash)
-
-            settings.transform_keys(&:to_sym)
           end
 
-          def attempt_render(prompt, payload, opts, attempt)
-            chat = call_llm(prompt, payload, opts, attempt)
-            content = extract_response(chat)
-            validate_json(content)
-            content
-          rescue Timeout::Error, IOError, Errno::ECONNREFUSED, Errno::ECONNRESET => _e
-            :retry
-          rescue ::JSON::ParserError => _e
-            @last_raw = content
-            :retry
-          rescue RuntimeError => e
-            raise if auth_error?(e)
-
-            { success: false, error: e.class.to_s, message: e.message }
-          rescue StandardError => e
-            { success: false, error: e.class.to_s, message: e.message }
-          end
-
-          def call_llm(prompt, payload, opts, attempt)
+          def call_llm(prompt:, payload:, opts:, attempt:)
             context = Legion::JSON.dump(payload)
-
-            return call_structured(prompt, context, opts) if opts[:structured] && opts[:schema] && structured_available?
-
-            full_prompt = build_prompt(prompt, context, attempt)
-            full_prompt = inject_schema_into_prompt(full_prompt, opts[:schema]) if opts[:structured] && opts[:schema]
-
-            llm_opts = build_llm_opts(opts)
-            Legion::LLM.chat(message: full_prompt, **llm_opts)
-          end
-
-          def structured_available?
-            Legion::LLM.respond_to?(:structured)
-          end
-
-          def call_structured(prompt, context, opts)
-            llm_opts = build_llm_opts(opts)
-            Legion::LLM.structured(
-              message: "#{prompt}\n\nPayload:\n```json\n#{context}\n```",
-              schema:  opts[:schema],
-              **llm_opts
-            )
-          end
-
-          def inject_schema_into_prompt(prompt, schema)
-            schema_json = Legion::JSON.dump(schema)
-            "#{prompt}\n\nYour response MUST conform to this JSON schema:\n```json\n#{schema_json}\n```"
-          end
-
-          def build_prompt(prompt, context, attempt)
-            base = "#{prompt}\n\nPayload:\n```json\n#{context}\n```\n\nRespond with valid JSON only. No explanation, no markdown fences."
-            return base unless attempt.positive?
-
-            "#{base}\n\nIMPORTANT: Your previous response was not valid JSON. Return ONLY a valid JSON object or array, nothing else."
-          end
-
-          def extract_response(chat)
-            content = chat.respond_to?(:content) ? chat.content : chat.to_s
-            content = content.strip
-            content = content.sub(/\A```(?:json)?\n?/, '').sub(/\n?```\z/, '') if content.start_with?('```')
-            content
-          end
-
-          def validate_json(content)
-            ::JSON.parse(content)
-          end
-
-          def auth_error?(error)
-            AUTH_ERRORS.match?(error.message)
-          end
-
-          def build_llm_opts(opts)
-            llm_opts = {}
-            llm_opts[:model] = opts[:model] if opts[:model]
-            llm_opts[:provider] = opts[:provider] if opts[:provider]
-            llm_opts[:temperature] = opts[:temperature] if opts[:temperature]
-            llm_opts[:system_prompt] = opts[:system_prompt] if opts[:system_prompt]
-            llm_opts[:caller] = opts.fetch(:caller, { extension: 'lex-transformer', mode: :transform })
-            llm_opts
-          end
-
-          def build_failure
-            if @last_raw
-              { success: false, error: 'invalid_json', message: 'max retries exhausted', raw: @last_raw }
-            else
-              { success: false, error: 'timeout', message: 'max retries exhausted' }
+            llm_opts = opts.slice(:model, :provider, :temperature, :caller).compact
+            llm_opts[:system] = opts[:system_prompt] if opts[:system_prompt]
+            message = "#{prompt}\n\nPayload:\n```json\n#{context}\n```"
+            if opts[:structured] && opts[:schema]
+              return Legion::LLM.structured(messages: [{ role: :user, content: message }], schema: opts[:schema], **llm_opts)
             end
+
+            message += "\n\nRespond with valid JSON only. No explanation, no markdown fences."
+            message += "\nReturn ONLY a valid JSON object or array. The previous response was invalid." if attempt.positive?
+            Legion::LLM.chat(message: message, **llm_opts)
+          end
+
+          def extract_response(chat:)
+            if chat.is_a?(Hash) && chat.key?(:valid)
+              raise Legion::Extensions::Transformer::InvalidTransformation, chat[:error] || 'structured output failed' unless chat[:valid] == true
+
+              return Legion::JSON.dump(chat.fetch(:data))
+            end
+
+            content = if chat.respond_to?(:message)
+                        chat.message
+                      elsif chat.respond_to?(:content)
+                        chat.content
+                      else
+                        chat
+                      end
+            content = content[:content] || content['content'] if content.is_a?(Hash)
+            content = content.to_s.strip
+            return content unless content.start_with?('```')
+
+            content.sub(/\A```(?:json)?\n?/, '').sub(/\n?```\z/, '')
           end
         end
       end

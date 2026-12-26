@@ -1,53 +1,220 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-require 'tilt'
-require 'json'
-
+require 'amq/protocol'
+require 'tmpdir'
+require 'sequel'
+require 'sequel/extensions/migration'
 require 'legion/extensions/transformer/runners/transform'
+require 'legion/transport/exchanges/task'
 
 RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
-  let(:test_class) do
-    klass = Class.new do
+  subject(:runner) do
+    stub_const('Legion::Extensions::Transformer::Runners::TransformHarness', Class.new do
+      include Legion::Settings::Helper
       include Legion::Extensions::Transformer::Runners::Transform
-
-      def from_json(str)
-        JSON.parse(str, symbolize_names: true)
-      end
-    end
-    klass.new
+    end).new
   end
 
-  describe '#render_transformation' do
-    it 'renders a static JSON transformation' do
-      result = test_class.render_transformation('{"key":"value"}', {})
-      expect(result).to eq({ key: 'value' })
-    end
+  let(:target) { { function: 'deliver', runner_routing_key: 'test.receiver.deliver', runner_class: 'Test::Receiver' } }
+  let(:received) { [] }
+  let(:published_headers) { [] }
 
-    it 'renders an ERB transformation with payload variables' do
-      template = '{"greeting":"hello <%= name %>"}'
-      result = test_class.render_transformation(template, { name: 'world' })
-      expect(result).to eq({ greeting: 'hello world' })
-    end
+  before(:context) do
+    @directory = Dir.mktmpdir('transformer-tasks')
+    @database = Sequel.sqlite(File.join(@directory, 'tasks.db'))
+    migrations = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path, 'lib/legion/data/migrations')
+    Sequel::Migrator.run(@database, migrations)
+    Sequel::Model.db = @database
+    %w[task extension runner function].each { |model| require "legion/data/models/#{model}" }
+  end
 
-    it 'renders ERB with nested payload access' do
-      template = '{"status":"<%= status_code %>"}'
-      result = test_class.render_transformation(template, { status_code: 200 })
-      expect(result).to eq({ status: '200' })
-    end
+  after(:context) do
+    @database.disconnect
+    FileUtils.remove_entry(@directory)
+  end
 
-    it 'handles transformation without ERB markers as static JSON' do
-      result = test_class.render_transformation('{"static":true}', { ignored: 'data' })
-      expect(result).to eq({ static: true })
+  before do
+    Legion::Transport::Connection.setup
+    @channel = Legion::Transport::Connection.session.create_channel
+    @queue = @channel.queue_declare_without_recording_topology('transformer-persisted-target')
+    @queue.bind('test', routing_key: 'test.receiver.deliver')
+    @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
+      published_headers << properties.headers
+      received << Legion::JSON.load(body)
     end
+  end
 
-    it 'uses explicit engine when provided' do
-      result = test_class.render_transformation('{"key":"value"}', {}, engine: :static)
-      expect(result).to eq({ key: 'value' })
-    end
+  after do
+    @channel.close
+    Legion::Transport::Local.reset!
+  end
 
-    it 'raises on unknown engine' do
-      expect { test_class.render_transformation('{}', {}, engine: :unknown) }.to raise_error(ArgumentError, /Unknown engine/)
+  around do |example|
+    previous = Legion::Data::Connection.sequel
+    Legion::Data::Connection.sequel = @database
+    Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
+      @database.transaction(rollback: :always, auto_savepoint: true) { example.run }
     end
+  ensure
+    Legion::Data::Connection.sequel = previous
+  end
+
+  def task_create(**values)
+    Legion::Data::Model::Task.create({ status: 'transformer.queued' }.merge(values)).values
+  end
+
+  it 'delivers function-backed tasks to generated and explicit routes on the registered extension exchange' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.runners.business.deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.custom.deliver')
+    task = task_create(function_id: action.id)
+    result = runner.transform(transformation: '{"x":1}', function_id: action.id, runner_id: receiver.id, task_id: task[:id],
+                              schema: { types: { x: Integer } }, relationship_id: 7)
+    expect(result).to include(success: true, args: { x: 1 }, task_id: task[:id], relationship_id: 7)
+    runner.send_task(function_id: action.id, runner_routing_key: 'lex.proof.custom.deliver', args: { y: 2 }, engine: 'static')
+    expect(received).to contain_exactly(include(args: { x: 1 }, runner_id: receiver.id, function: 'deliver'), include(args: { y: 2 }, engine: 'static'))
+    expect(published_headers.map { |headers| AMQ::Protocol::Table.encode(headers) }).to all(be_a(String))
+    expect(published_headers.first[:schema]).to eq(types: { x: 'Integer' })
+  end
+  it 'uses the registered route when a function target also carries the legacy runner route' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.runners.business.deliver')
+
+    runner.send_task(function_id: action.id, runner_routing_key: 'lex.proof.business.deliver',
+                     args: { value: 3 }, engine: 'static')
+
+    expect(received).to contain_exactly(include(args: { value: 3 }, function: 'deliver'))
+  end
+
+  it 'records scalar client output as a failed stage without dispatch' do
+    task = task_create
+    result = runner.transform(transformation: 'value', engine: :jsonpath, args: { value: 'plain text' }, task_id: task[:id], **target)
+    expect(result).to include(success: false, status: 'transformer.failed')
+    expect(Legion::Data::Model::Task[task[:id]].status).to eq('transformer.failed')
+    expect(received).to be_empty
+  end
+
+  it 'creates distinct fanout children and directly publishes their own identities and arguments' do
+    parent = task_create
+    first = runner.transform(transformation: '[{"id":1},{"id":2}]', task_id: parent[:id], message_id: 'parent-message', **target)
+    children = Legion::Data::Model::Task.where(parent_id: parent[:id]).order(:id).all.map(&:values)
+    expect(first).to include(success: true, durable: false)
+    expect(children.size).to eq(2)
+    expect(children.map { |child| Legion::JSON.load(child[:function_args]) }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children.map { |child| Legion::JSON.load(child[:payload])[:args] }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children).to all(include(status: 'task.queued', master_id: parent[:id], depth: 1))
+    expect(received.map { |message| message[:args] }).to eq([{ id: 1 }, { id: 2 }])
+    expect(received.map { |message| message[:task_id] }).to eq(children.map { |child| child[:id] })
+    expect(received.map { |message| message[:message_id] }.uniq.size).to eq(2)
+    expect(received.map { |message| message[:message_id] }).not_to include('parent-message')
+    expect(Legion::Data::Model::Task.where(id: parent[:id]).get(:status)).to eq('task.multiplied')
+
+    second = runner.transform(transformation: '[{"id":3}]', task_id: parent[:id], **target)
+    expect(second).to include(success: true, duplicate: true, status: 'task.multiplied')
+    expect(received.size).to eq(2)
+  end
+
+  it 'preserves metadata and serializes only final chain output into the ordinary task row' do
+    parent = task_create
+    task = task_create(parent_id: parent[:id], master_id: parent[:id])
+    metadata = { parent_id: parent[:id], master_id: parent[:id], principal_id: 'principal-1', principal_type: 'service',
+                 worker_id: 'worker-1', tenant_id: 'tenant-1', correlation_id: 'correlation', source: 'scheduler',
+                 schedule_id: 'schedule', occurrence_id: 'occurrence', depth: 1, schema: { required_keys: ['final'] }, engine_options: { custom: true } }
+    outcome = runner.transform(steps:   [{ transformation: '{"initial":"input"}' }, { transformation: '{"final":"<%= initial %>"}' }],
+                               task_id: task[:id], **metadata, **target)
+    expect(outcome).to include(success: true, result: { final: 'input' }, durable: false)
+    expect(received.size).to eq(1)
+    expect(received.first).to include(metadata.merge(task_id: task[:id], args: { final: 'input' }))
+    stored = Legion::Data::Model::Task[task[:id]].values
+    expect(stored[:status]).to eq('task.queued')
+    expect(Legion::JSON.load(stored[:function_args])).to eq(final: 'input')
+    expect(Legion::JSON.load(stored[:payload])).to include(metadata.merge(definition_version: outcome[:definition_version]))
+  end
+
+  it 'keeps rendered identity and routing fields inside business arguments' do
+    task = task_create
+    outcome = runner.transform(transformation: '{"task_id":999,"function":"wrong","principal_id":"wrong"}',
+                               task_id: task[:id], principal_id: 'trusted', **target)
+    expect(outcome).to include(success: true)
+    expect(received.first).to include(task_id: task[:id], function: 'deliver', principal_id: 'trusted',
+                                      args: { task_id: 999, function: 'wrong', principal_id: 'wrong' })
+  end
+
+  it 'records schema failures as JSON without publishing a target' do
+    task = task_create
+    outcome = runner.transform(transformation: '{"id":"wrong"}', schema: { types: { id: 'integer' } }, task_id: task[:id], **target)
+    expect(outcome).to include(success: false, status: 'transformer.validation_failed')
+    expect(received).to be_empty
+    stored = Legion::Data::Model::Task[task[:id]].values
+    expect(stored[:status]).to eq('transformer.validation_failed')
+    expect(Legion::JSON.load(stored[:results])).to include(success: false, status: 'transformer.validation_failed')
+  end
+
+  it 'records rendering errors without publishing a target' do
+    task = task_create
+    expect(runner.transform(transformation: '{broken', task_id: task[:id], **target)).to include(success: false, status: 'transformer.failed')
+    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('transformer.failed')
+    expect(received).to be_empty
+  end
+
+  it 'does not interfere with running or terminal target tasks' do
+    %w[task.running running task.failed task.completed task.cancelled].each do |status|
+      task = task_create(status: status)
+      expect(runner.transform(transformation: '{}', task_id: task[:id], **target)).to include(duplicate: true, status: status)
+      expect(Legion::Data::Model::Task[task[:id]][:status]).to eq(status)
+    end
+    expect(received).to be_empty
+  end
+
+  it 'accepts legacy completed deliveries without dispatching or changing the target' do
+    %w[completed complete multiplied].each do |status|
+      task = task_create(status: status)
+      expect(runner.transform(transformation: '{}', task_id: task[:id], **target))
+        .to include(success: true, duplicate: true, status: status)
+      expect(Legion::Data::Model::Task[task[:id]][:status]).to eq(status)
+    end
+    expect(received).to be_empty
+  end
+
+  it 'does not dispatch cancelled tasks' do
+    task = task_create(cancelled_at: Time.now)
+    expect(runner.transform(transformation: '{}', task_id: task[:id], **target)).to include(success: false, status: 'task.cancelled')
+    expect(received).to be_empty
+    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('task.cancelled')
+  end
+
+  it 'bounds fanout before creating any child' do
+    task = task_create
+    Legion::Settings.with_overlay(extensions: { transformer: { execution: { max_fanout: 1 } } }) do
+      expect(runner.transform(transformation: '[{},{}]', task_id: task[:id], **target)).to include(success: false)
+    end
+    expect(Legion::Data::Model::Task.where(parent_id: task[:id]).count).to eq(0)
+    expect(received).to be_empty
+  end
+
+  it 'checks child depth before changing task rows or publishing' do
+    task = task_create
+    Legion::Settings.with_overlay(extensions: { transformer: { execution: { max_depth: 1 } } }) do
+      expect { runner.transform(transformation: '[{}]', task_id: task[:id], depth: 1, **target) }
+        .to raise_error(ArgumentError, 'fanout depth exceeds 1')
+    end
+    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('transformer.queued')
+    expect(Legion::Data::Model::Task.where(parent_id: task[:id]).count).to eq(0)
+    expect(received).to be_empty
+  end
+
+  it 'raises rejected publication without pretending persisted rows guarantee delivery' do
+    task = task_create
+    @channel.close
+    Legion::Transport::Local.reset!
+    expect { runner.transform(transformation: '{}', task_id: task[:id], **target) }.to raise_error(Legion::Transport::PublishRejected)
+    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('task.queued')
   end
 end

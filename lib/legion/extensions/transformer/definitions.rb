@@ -1,53 +1,47 @@
 # frozen_string_literal: true
 
+require 'legion/extensions/transformer'
+
 module Legion
   module Extensions
     module Transformer
       class Definitions
         class << self
-          def fetch(name)
-            defns = load_definitions
-            return nil unless defns&.key?(name)
+          def fetch(key = nil, name: key, **)
+            entries = definitions
+            raw = entries.fetch(name.to_sym) { entries[name.to_s] }
+            return if raw.nil?
+            raise Legion::Extensions::Transformer::InvalidTransformation, "transformer definition #{name} must be a Hash" unless raw.is_a?(Hash)
 
-            symbolize_definition(defns[name])
+            definition = raw.transform_keys(&:to_sym)
+            definition[:engine] = definition[:engine].to_sym if key && definition[:engine]
+            definition[:engine_options] = merge_options(definition)
+            definition
           end
 
           def names
-            defns = load_definitions
-            return [] unless defns
-
-            defns.keys
+            definitions.keys
           end
 
           def merge_options(definition, **overrides)
-            base = definition[:engine_options] || {}
-            base.merge(overrides)
+            options = definition[:engine_options] || definition['engine_options'] || {}
+            raise Legion::Extensions::Transformer::InvalidTransformation, 'engine_options must be a Hash' unless options.is_a?(Hash)
+
+            options.transform_keys(&:to_sym).merge(overrides.transform_keys(&:to_sym))
           end
 
           private
 
-          def load_definitions
-            return nil unless defined?(Legion::Settings)
+          def definitions
+            legacy = Legion::Settings[:'lex-transformer']
+            previous = legacy && (legacy[:definitions] || legacy['definitions'])
+            configured = Legion::Extensions::Transformer.settings.fetch(:definitions)
+            unless configured.is_a?(Hash) && (previous.nil? || previous.is_a?(Hash))
+              raise Legion::Extensions::Transformer::InvalidTransformation,
+                    'transformer definitions must be a Hash'
+            end
 
-            Legion::Settings.dig('lex-transformer', 'definitions')
-          rescue StandardError => _e
-            nil
-          end
-
-          def symbolize_definition(raw)
-            defn = {}
-            defn[:transformation] = raw['transformation'] || raw[:transformation]
-            defn[:engine] = (raw['engine'] || raw[:engine])&.to_sym
-            defn[:engine_options] = symbolize_hash(raw['engine_options'] || raw[:engine_options] || {})
-            defn[:schema] = raw['schema'] || raw[:schema]
-            defn[:conditions] = raw['conditions'] || raw[:conditions]
-            defn
-          end
-
-          def symbolize_hash(hash)
-            return {} unless hash.is_a?(Hash)
-
-            hash.transform_keys(&:to_sym)
+            previous.to_h.reject { |key, _| configured.key?(key.to_sym) || configured.key?(key.to_s) }.merge(configured)
           end
         end
       end

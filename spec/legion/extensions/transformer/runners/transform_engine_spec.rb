@@ -1,85 +1,116 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-
-module Legion
-  module Extensions
-    module Transformer
-      module Transport
-        module Messages
-          unless defined?(Legion::Extensions::Transformer::Transport::Messages::Message)
-            class Message
-              def initialize(**); end
-
-              def publish; end
-            end
-          end
-        end
-      end
-    end
-  end
-end
-
+require 'amq/protocol'
 require 'legion/extensions/transformer/runners/transform'
+require 'legion/transport/exchanges/task'
 
-RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
-  let(:test_class) do
-    Class.new do
+RSpec.describe 'Transformer stage publication' do
+  subject(:runner) do
+    stub_const('Legion::Extensions::Transformer::Runners::TransformHarness', Class.new do
+      include Legion::Settings::Helper
       include Legion::Extensions::Transformer::Runners::Transform
+    end).new
+  end
 
-      def task_update(*_args, **_opts); end
-      def generate_task_log(**_opts); end
+  let(:target) { { function: 'deliver', runner_routing_key: 'test.receiver.deliver', runner_class: 'Test::Receiver' } }
+  let(:received) { [] }
+  let(:published_headers) { [] }
 
-      def from_json(str)
-        Legion::JSON.load(str)
-      rescue StandardError
-        str
-      end
+  before do
+    Legion::Transport::Connection.setup
+    @channel = Legion::Transport::Connection.session.create_channel
+    @queue = @channel.queue_declare_without_recording_topology('transformer-test-target')
+    @queue.bind('test', routing_key: 'test.receiver.deliver')
+    @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
+      published_headers << properties.headers
+      received << Legion::JSON.load(body)
     end
   end
 
-  subject { test_class.new }
+  after do
+    @channel.close
+    Legion::Transport::Local.reset!
+  end
 
-  describe '#send_task' do
-    it 'includes engine in the forwarded payload' do
-      message_double = double('Message', publish: true)
-      allow(Legion::Extensions::Transformer::Transport::Messages::Message).to receive(:new).and_return(message_double)
+  around do |example|
+    Legion::Settings.with_overlay(data: { connected: false }, transport: { messages: { encrypt: false } }) { example.run }
+  end
 
-      opts = {
-        task_id:         1,
-        relationship_id: 2,
-        function_id:     3,
-        function:        'transform',
-        chain_id:        4,
-        engine:          'llm',
-        args:            { work_item: { title: 'test' } }
-      }
+  it 'encodes class-based schemas in real AMQP table headers without changing caller options' do
+    schema = { types: { id: Integer, name: String } }
+    options = { schema: { types: { id: Integer } } }
+    runner.transform(transformation: '{"id":2,"name":"Ada"}', schema: schema, engine_options: options, **target)
+    expect(published_headers.size).to eq(1)
+    expect(AMQ::Protocol::Table.encode(published_headers.first)).not_to be_empty
+    expect(published_headers.first[:schema]).to eq(types: { id: 'Integer', name: 'String' })
+    expect(received.first[:engine_options]).to eq(schema: { types: { id: 'Integer' } })
+    expect(schema[:types][:id]).to equal(Integer)
+    expect(options[:schema][:types][:id]).to equal(Integer)
+  end
 
-      subject.send_task(**opts)
+  it 'dispatches a disconnected generated route on the full nested exchange' do
+    @queue.bind('lex.proof.nested', routing_key: 'lex.proof.nested.runners.business.deliver')
+    runner.transform(transformation: '{"deliver":true}', function: 'deliver',
+                     runner_routing_key: 'lex.proof.nested.runners.business.deliver')
+    expect(received).to contain_exactly(include(args: { deliver: true }))
+  end
 
-      expect(Legion::Extensions::Transformer::Transport::Messages::Message).to have_received(:new) do |**args|
-        expect(args[:engine]).to eq('llm')
-      end
+  it 'retains the public Ruby methods and keeps dispatch helpers out of runner discovery' do
+    runner_module = Legion::Extensions::Transformer::Runners::Transform
+    expect(runner_module.public_instance_methods(false)).to contain_exactly(:transform, :transform_chain)
+    expect(runner.render_transformation('{"name":"<%= name %>"}', { name: 'Ada' })).to eq(name: 'Ada')
+    runner.dispatch_transformed(target.merge(args: { value: 1 }))
+    runner.dispatch_multiplied(target.merge(args: [{ value: 2 }, { value: 3 }]))
+    runner.send_task(**target, args: { value: 4 }, engine: 'static')
+    expect(received.map { |message| message[:args] }).to eq([{ value: 1 }, { value: 2 }, { value: 3 }, { value: 4 }])
+    expect(received.last).to include(engine: 'static')
+  end
+
+  it 'returns accumulated data without publishing from transform_chain' do
+    result = runner.transform_chain(steps: [{ transformation: '{"value":1}' }, { transformation: '{"final":<%= value + 1 %>}' }], task_id: 3)
+    expect(result).to include(success: true, task_id: 3, value: 1, final: 2, args: { final: 2 })
+    failed = runner.transform_chain(steps: [{ transformation: '{}', schema: { required: ['missing'] } }])
+    expect(failed).to include(success: false, status: 'transformer.validation_failed')
+    expect(received).to be_empty
+  end
+
+  it 'publishes only the final chain output through the real transport' do
+    result = runner.transform(steps: [{ transformation: '{"value":1}' }, { transformation: '{"final":<%= value + 1 %>}' }], **target)
+    expect(result).to include(success: true, result: { final: 2 }, durable: false)
+    expect(received.map { |message| message[:args] }).to eq([{ final: 2 }])
+  end
+
+  it 'gives ephemeral fanout distinct message identities without inheriting the parent task identity' do
+    outcome = runner.transform(transformation: '[{"value":1},{"value":2}]', task_id: 12, message_id: 'parent-message', **target)
+    expect(outcome).to include(success: true, durable: false)
+    expect(received.map { |message| message[:args] }).to eq([{ value: 1 }, { value: 2 }])
+    expect(received.map { |message| message[:message_id] }.uniq.size).to eq(2)
+    expect(received.map { |message| message[:message_id] }).not_to include('parent-message')
+    expect(received).to all(include(parent_id: 12, master_id: 12, depth: 1))
+    expect(received).to all(satisfy { |message| !message.key?(:task_id) })
+  end
+
+  it 'does not publish malformed JSON or scalar output' do
+    expect(runner.transform(transformation: '{broken', **target)).to include(success: false)
+    expect(runner.transform(transformation: '42', **target)).to include(success: false)
+    expect(received).to be_empty
+  end
+
+  it 'executes named conditions with the real Conditioner client and never fails open' do
+    definition = { transformation: '{"accepted":true}', conditions: { all: [{ fact: 'allowed', operator: 'equal', value: true }] } }
+    Legion::Settings.with_overlay(extensions: { transformer: { definitions: { gate: definition } } }) do
+      expect(runner.transform(name: 'gate', args: { allowed: true }, **target)).to include(success: true)
+      expect(runner.transform(name: 'gate', args: { allowed: false }, **target)).to include(success: false)
+      definition[:conditions][:all].first[:operator] = 'invalid'
+      expect(runner.transform(name: 'gate', args: { allowed: true }, **target)).to include(success: false)
     end
+    expect(received.map { |message| message[:args] }).to eq([{ accepted: true }])
+  end
 
-    it 'does not include engine when not present in payload' do
-      message_double = double('Message', publish: true)
-      allow(Legion::Extensions::Transformer::Transport::Messages::Message).to receive(:new).and_return(message_double)
-
-      opts = {
-        task_id:         1,
-        relationship_id: 2,
-        function_id:     3,
-        function:        'transform',
-        chain_id:        4,
-        args:            { work_item: { title: 'test' } }
-      }
-
-      subject.send_task(**opts)
-
-      expect(Legion::Extensions::Transformer::Transport::Messages::Message).to have_received(:new) do |**args|
-        expect(args).not_to have_key(:engine)
-      end
-    end
+  it 'raises a rejected publication rather than reporting a successful handoff' do
+    @channel.close
+    Legion::Transport::Local.reset!
+    expect { runner.transform(transformation: '{}', **target) }.to raise_error(Legion::Transport::PublishRejected)
   end
 end

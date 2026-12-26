@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.4.2] - 2026-12-26
+
+### Fixed
+- Prefer the registered destination route when dispatch metadata also carries Tasker's legacy runner routing key, avoiding unroutable task handoffs.
+- Reject non-Array `trusted_engines` and `template_markers` settings with `InvalidTransformation` instead of deferring configuration errors to task retry handling.
+
+## [0.4.1] - 2026-12-24
+
+### Fixed
+- Report the optional LLM as unavailable when only its namespace has loaded. The same client can transform after startup. Errors raised inside the runtime still propagate.
+
+## [0.4.0] - 2026-12-23
+
+### Added
+- Accept keyword engine and registry calls alongside the 0.3.8 positional forms. Keep positional custom engines, `Registry.reset!`, `Definitions.merge_options` and all public runner methods.
+- Add `transform(steps:)` to execute a chain and return the final rendering. The existing `transform_chain` keeps the accumulated context and last `args` without dispatching a task.
+- Add live settings for engine permissions, retry limits, maximum task depth and maximum fanout. Read named definitions from `extensions.transformer.definitions` and retain `lex-transformer.definitions`.
+
+### Fixed
+- Load the transform subscription through the normal LegionIO actor API. Let the host build the transport once and bind `task.transform` to both `task.subtask.transform` and `task.conditioner.succeeded`.
+- Publish each task on its destination exchange using its registered runner route. Preserve correlation, identity, lineage, schedule and definition metadata.
+- Encode Ruby schema classes as their type names in AMQP headers. Let missing methods and provider call signature errors propagate through the engine and client.
+- Retain `Transport::Messages::Message`, runner `args` and standalone text and JSONPath scalar results. Check dispatchable shape at the task boundary.
+- Read Legion LLM chat messages and structured output using the current request and response formats. Preserve positional engine failure results and distinguish engine failures from JSON business data.
+- Evaluate named conditions through Conditioner's `valid` result. Validate every fanout item against the schema before creating children.
+- Give each fanout child distinct task and message identifiers. Leave running, cancelled and terminal rows untouched on redelivery.
+
+### Upgrade notes
+- Register custom engines and explicitly grant them in `extensions.transformer.allowed_engines`. ERB requires a Boolean `allow_trusted_engines: true` for administrator-owned templates.
+- Malformed JSON objects and arrays, invalid schemas, failed conditions and scalar task arguments stop dispatch. Unavailable or malformed conditions fail closed.
+- Confirmed publication failures propagate. Task writes and publication are separate operations. A successful handoff reports `durable: false` and does not guarantee downstream completion.
+- Require Settings 1.4.5, Data 1.11.0, Transport 1.4.32 and Conditioner 0.4.0. PR checks use released foundation gems and pin the companion Conditioner revision.
+
 ## [0.3.8] - 2026-04-23
 
 ### Fixed
