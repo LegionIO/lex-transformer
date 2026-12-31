@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.3] - 2026-12-31
+
+### Fixed
+- Match the task exchange filename to its `Task` constant so native transport discovery uses the shared `task` exchange. Retain the original `Transformer` constant for Ruby callers.
+- Declare the transform subscription's existing manual handoff policy through the native actor DSL.
+- Correct the documented subscription prefetch to the framework default of two deliveries.
+- Qualify CI and security against the same current Conditioner 0.4.1 source; publication remains a release prerequisite.
+
 ## [0.4.2] - 2026-12-26
 
 ### Fixed

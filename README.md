@@ -129,7 +129,7 @@ The actor uses `transform` to publish a task for the target runner. Its success 
 - Publication rejection raises. Task rows and broker publication are not an atomic operation: interrupted fanout may leave some children published, and redelivery may repeat work. There is no transactional outbox, execution lease, recorded-transformation replay, or exactly-once guarantee. Responses report `durable: false` even when Task rows are stored.
 - Without connected Data/task storage, publication still uses `publish!`. An explicit `function` and full `runner_routing_key` are required when no database-backed `function_id` can be resolved. Use the full registered route, for example `lex.proof.runners.business.deliver` on exchange `lex.proof`. The original `<exchange>.<queue>.<function>` form also works.
 
-The runtime assumes consumer prefetch 1. Persistence uses the Task model's `create` and `update` methods.
+The subscription inherits the framework's prefetch default of two deliveries. Persistence uses the Task model's `create` and `update` methods.
 
 ## Development
 

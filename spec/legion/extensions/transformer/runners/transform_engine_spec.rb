@@ -4,6 +4,7 @@ require 'spec_helper'
 require 'amq/protocol'
 require 'legion/extensions/transformer/runners/transform'
 require 'legion/transport/exchanges/task'
+require 'legion/extensions/transformer/transport/exchanges/task'
 
 RSpec.describe 'Transformer stage publication' do
   subject(:runner) do
@@ -35,6 +36,12 @@ RSpec.describe 'Transformer stage publication' do
 
   around do |example|
     Legion::Settings.with_overlay(data: { connected: false }, transport: { messages: { encrypt: false } }) { example.run }
+  end
+
+  it 'resolves the discovered task exchange and its original Ruby name to the shared task exchange' do
+    exchange = Legion::Extensions::Transformer::Transport::Exchanges::Task.new
+    expect(exchange.exchange_name).to eq('task')
+    expect(Legion::Extensions::Transformer::Transport::Exchanges::Transformer).to equal(exchange.class)
   end
 
   it 'encodes class-based schemas in real AMQP table headers without changing caller options' do
