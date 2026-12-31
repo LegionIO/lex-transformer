@@ -100,7 +100,7 @@ module Legion
                      message: "transformer definition not found: #{name}" }
           end
 
-          if definition.key?(:conditions)
+          unless definition[:conditions].nil?
             require 'legion/extensions/conditioner/client'
             condition = Legion::Extensions::Conditioner::Client.new.evaluate(conditions: definition[:conditions], values: payload)
             unless condition[:valid] == true

@@ -55,7 +55,7 @@ module Legion
             items.each do |args|
               child = metadata.merge(parent_id: payload[:task_id], master_id: payload[:master_id] || payload[:task_id],
                                      depth: depth, args: args, message_id: SecureRandom.uuid)
-              if task
+              if Legion::Data.connected?
                 row = Legion::Data::Model::Task.create(
                   child.slice(*Legion::Data::Model::Task.columns).merge(
                     status: task_status(name: :queued), function_args: Legion::JSON.dump(args), payload: Legion::JSON.dump(child)

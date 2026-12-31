@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.4] - 2026-12-31
+
+### Fixed
+- Restore distinct persisted fanout child tasks for connected legacy callers without an incoming parent task ID.
+- Treat a named definition's null condition as absent while retaining validation of non-null conditions.
+- Enforce a declared schema root type before per-object validation; an object schema cannot admit Array fanout, including an empty Array. Untyped legacy fanout remains supported.
+- Align CI and security with the vetted Conditioner 0.4.4 development candidate; compatible registry publication remains a release prerequisite.
+
 ## [0.4.3] - 2026-12-31
 
 ### Fixed

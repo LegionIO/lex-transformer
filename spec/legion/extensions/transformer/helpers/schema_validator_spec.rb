@@ -5,6 +5,17 @@ require 'legion/extensions/transformer/helpers/schema_validator'
 
 RSpec.describe Legion::Extensions::Transformer::Helpers::SchemaValidator do
   describe '.validate' do
+    it 'checks declared root types before validating objects and preserves untyped fanout' do
+      schema = { 'type' => 'object', 'required' => ['value'] }
+      expect(described_class.validate(schema: schema, data: { value: 2 })).to eq(valid: true)
+      [[], [{ value: 2 }]].each do |data|
+        expect(described_class.validate(schema: schema, data: data)).to eq(valid: false, errors: ['root expected Hash, got Array'])
+      end
+      expect(described_class.validate(schema: { type: Array }, data: [{ value: 2 }])).to eq(valid: true)
+      expect(described_class.validate(schema: { required: ['value'] }, data: [{ value: 2 }])).to eq(valid: true)
+      expect { described_class.validate(schema: { type: 'unknown' }, data: {}) }.to raise_error(Legion::Extensions::Transformer::InvalidTransformation)
+    end
+
     context 'with nil schema' do
       it 'returns valid: true' do
         result = described_class.validate(schema: nil, data: { name: 'Alice' })

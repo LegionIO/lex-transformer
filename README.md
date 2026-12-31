@@ -71,7 +71,7 @@ Configure `extensions.transformer` through Legion Settings. The extension regist
 client.transform(name: 'notify', payload: { allowed: true })
 ```
 
-Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, `conditions`, or `steps`. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. Existing `lex-transformer.definitions` entries remain available. An entry in `extensions.transformer.definitions` wins when both define the same name.
+Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, `conditions`, or `steps`. An omitted or null condition leaves the definition unconditional; a malformed non-null condition fails closed. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. Existing `lex-transformer.definitions` entries remain available. An entry in `extensions.transformer.definitions` wins when both define the same name.
 
 | Setting | Default | Purpose |
 |---|---|---|
@@ -114,7 +114,7 @@ The host owns LLM startup. An absent, partially loaded or stopped runtime raises
 
 ## Schema boundary
 
-The validator checks required fields and types. Supported forms are `required_keys`/`types` and the equivalent JSON-style `required`/`properties.<field>.type`. Every object in a fanout is checked. A missing required field or wrong type returns `transformer.validation_failed`.
+The validator checks required fields and types. Supported forms are `required_keys`/`types` and the equivalent JSON-style `required`/`properties.<field>.type`. A declared root `type` is checked first: `type: 'object'` rejects Arrays, including empty Arrays. Omitting the root type retains legacy per-object fanout validation. Every object in a fanout is checked. A missing required field or wrong type returns `transformer.validation_failed`.
 
 Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `object`/`hash`, `array`, and `null`/`nilclass`. Ruby classes such as `String`, `Integer`, `Hash`, and `Numeric` also work. Names are case-insensitive. Unsupported types fail clearly rather than silently disabling checks.
 
@@ -124,7 +124,7 @@ The actor uses `transform` to publish a task for the target runner. Its success 
 
 - A persisted single-output task retains its original `task_id`, parent/master lineage, policy context, schema, engine options, schedule/occurrence, correlation and definition revision.
 - The stage updates the ordinary Task model with `task.queued`, JSON-serialized `function_args` and the outgoing `payload`, then publishes directly with `publish!`. Rendering and validation failures update the task status and JSON-serialized `results` without publishing.
-- Fanout creates one ordinary Task model per child with distinct task and message identities, serialized child arguments, `parent_id` pointing to the transform task, and preserved master lineage. Each child is published directly. After all publications succeed, the parent becomes `task.multiplied`, denoting handoff rather than completion of child effects. Child IDs are created here because downstream actors default to `generate_task? false`.
+- With connected Data, fanout creates one ordinary Task model per child, including for legacy requests without a parent task ID, with distinct task and message identities, serialized child arguments, `parent_id` pointing to the transform task when present, and preserved master lineage. Each child is published directly. After all publications succeed, an existing parent becomes `task.multiplied`, denoting handoff rather than completion of child effects. Child IDs are created here because downstream actors default to `generate_task? false`.
 - Cancelled, terminal, or already-running tasks are not dispatched again, including legacy `running` and completed status names. Previously completed deliveries return successful duplicate outcomes without rewriting the task. Child depth and fanout limits are checked before creation.
 - Publication rejection raises. Task rows and broker publication are not an atomic operation: interrupted fanout may leave some children published, and redelivery may repeat work. There is no transactional outbox, execution lease, recorded-transformation replay, or exactly-once guarantee. Responses report `durable: false` even when Task rows are stored.
 - Without connected Data/task storage, publication still uses `publish!`. An explicit `function` and full `runner_routing_key` are required when no database-backed `function_id` can be resolved. Use the full registered route, for example `lex.proof.runners.business.deliver` on exchange `lex.proof`. The original `<exchange>.<queue>.<function>` form also works.

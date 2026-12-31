@@ -14,6 +14,7 @@ RSpec.describe Legion::Extensions::Transformer::Definitions do
 
   it 'accepts legacy names and option overrides, preferring canonical definitions for duplicate names' do
     original = { 'engine' => 'static', 'transformation' => '{"old":true}', 'engine_options' => { 'model' => 'initial', 'temperature' => 0.1 } }
+    original['conditions'] = nil
     config = { 'lex-transformer' => { 'definitions' => { 'original' => original, 'notice' => original } },
                extensions: { transformer: { definitions: { notice: { transformation: '{"new":true}' } } } } }
     Legion::Settings.with_overlay(config) do

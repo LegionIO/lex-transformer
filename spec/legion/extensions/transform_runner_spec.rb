@@ -121,6 +121,36 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(received.size).to eq(2)
   end
 
+  it 'tracks every connected legacy scheduled fanout item without requiring a parent task' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    @queue.bind('lex.proof', routing_key: 'lex.proof.runners.business.deliver')
+
+    outcome = runner.transform(transformation: '[{"id":1},{"id":2}]', function_id: action.id,
+                               function: 'deliver', runner_class: receiver.namespace, args: { batch: 1 })
+    children = Legion::Data::Model::Task.where(function_id: action.id).order(:id).all
+    expect(outcome).to include(success: true, durable: false)
+    expect(children.size).to eq(2)
+    expect(children.map(&:id).uniq.size).to eq(2)
+    expect(children.map { |child| Legion::JSON.load(child.function_args) }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children.map(&:values)).to all(include(status: 'task.queued', parent_id: nil, master_id: nil, depth: 1))
+    expect(received.map { |message| message[:task_id] }).to eq(children.map(&:id))
+    expect(received.map { |message| message[:args] }).to eq([{ id: 1 }, { id: 2 }])
+    expect(received.map { |message| message[:message_id] }.uniq.size).to eq(2)
+  end
+
+  it 'rejects Array output under an object schema before creating or publishing children' do
+    task = task_create
+    outcome = runner.transform(transformation: '$.results.dispatch', engine: :jsonpath, schema: { type: 'object', required: ['value'] },
+                               results: { dispatch: [{ value: 2 }] }, task_id: task[:id], **target)
+    expect(outcome).to include(success: false, status: 'transformer.validation_failed')
+    expect(Legion::Data::Model::Task[task[:id]].status).to eq('transformer.validation_failed')
+    expect(Legion::Data::Model::Task.where(parent_id: task[:id]).count).to eq(0)
+    expect(received).to be_empty
+  end
+
   it 'preserves metadata and serializes only final chain output into the ordinary task row' do
     parent = task_create
     task = task_create(parent_id: parent[:id], master_id: parent[:id])

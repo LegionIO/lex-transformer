@@ -20,6 +20,12 @@ module Legion
               raise Legion::Extensions::Transformer::InvalidTransformation, 'schema must be a Hash' unless schema.is_a?(Hash)
 
               normalized = schema.transform_keys(&:to_sym)
+              if normalized.key?(:type)
+                root_types = resolve_type(type: normalized[:type])
+                unless root_types.any? { |type| data.is_a?(type) }
+                  return { valid: false, errors: ["root expected #{root_types.join(' or ')}, got #{data.class}"] }
+                end
+              end
               required = normalized.fetch(:required_keys) { normalized.fetch(:required, []) }
               raise Legion::Extensions::Transformer::InvalidTransformation, 'required keys must be an Array' unless required.is_a?(Array)
 
