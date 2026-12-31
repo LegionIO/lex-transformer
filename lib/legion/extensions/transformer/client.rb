@@ -13,10 +13,13 @@ module Legion
       class Client
         include Legion::Transport::Task::Protocol::Helper
         include Legion::Logging::Helper
+        include Legion::JSON::Helper
+        include Legion::Settings::Helper
+
+        def segments(**) = [:transformer]
 
         def transform(payload:, transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil, **)
-          engine_options ||= {}
-          raise Legion::Extensions::Transformer::InvalidTransformation, 'engine_options must be a Hash' unless engine_options.is_a?(Hash)
+          engine_options = Legion::Extensions::Transformer::Definitions.merge_options({ engine_options: engine_options })
           return transform_by_name(name:, payload:, engine:, schema:, engine_options:) if transformation.nil? && name
 
           return transform_steps(steps: steps, payload: payload, schema: schema) if steps
@@ -28,16 +31,30 @@ module Legion
                      else
                        Legion::Extensions::Transformer::Engines::Registry.detect(template: transformation)
                      end
-          rendered = render_template(engine: selected, template: transformation, payload: payload, options: engine_options)
-          return rendered.merge(status: task_status(name: :transformer_failed)) if rendered.is_a?(Hash) && rendered[:success] == false && rendered.key?(:error)
+          log.debug "[transformer] render starting engine=#{selected.name}"
+          render = selected.method(:render)
+          options = engine_options.except(:template, :payload)
+          rendered = if render.parameters.any? { |kind, _| %i[req opt rest].include?(kind) }
+                       render.call(transformation, payload, **options)
+                     else
+                       render.call(template: transformation, payload: payload, **options)
+                     end
+          if rendered.is_a?(Hash) && rendered[:success] == false
+            log.warn "[transformer] engine failed engine=#{selected.name}"
+            return rendered.merge(status: task_status(name: :transformer_failed))
+          end
 
           rendered = parse_rendered(value: rendered) if rendered.is_a?(String)
           validate_output!(result: rendered, engine: selected.name)
           validation = Legion::Extensions::Transformer::Helpers::SchemaValidator.validate(schema: schema, data: rendered)
-          return { success: false, status: task_status(name: :transformer_validation_failed), errors: validation[:errors] } unless validation[:valid]
+          unless validation[:valid]
+            log.warn "[transformer] validation failed errors=#{validation[:errors].size}"
+            return { success: false, status: task_status(name: :transformer_validation_failed), errors: validation[:errors] }
+          end
 
-          revision = Digest::SHA256.hexdigest(Legion::JSON.dump({ transformation: transformation, engine: selected.name,
+          revision = Digest::SHA256.hexdigest(json_dump({ transformation: transformation, engine: selected.name,
                                                                 schema: schema, engine_options: engine_options }))
+          log.debug "[transformer] render succeeded engine=#{selected.name} output=#{rendered.class}"
           { success: true, result: rendered, definition_version: revision }
         rescue Legion::Extensions::Transformer::InvalidTransformation, Legion::Extensions::Conditioner::ConfigurationError,
                Legion::JSON::ParseError, LoadError => e
@@ -69,18 +86,7 @@ module Legion
           { success: false, status: task_status(name: :transformer_failed), error: 'ArgumentError', message: e.message }
         end
 
-        private
-
-        def render_template(engine:, template:, payload:, options:)
-          render = engine.method(:render)
-          options = options.transform_keys(&:to_sym).except(:template, :payload)
-          # Select one convention before invoking the engine. Retrying an ArgumentError could repeat an effect.
-          return render.call(template, payload, **options) if render.parameters.any? { |kind, _| %i[req opt rest].include?(kind) }
-
-          render.call(template: template, payload: payload, **options)
-        end
-
-        def transform_steps(steps:, payload:, schema:)
+        def transform_steps(steps:, payload:, schema:, **)
           raise Legion::Extensions::Transformer::InvalidTransformation, 'steps must be a nonempty Array' unless steps.is_a?(Array) && !steps.empty?
 
           outcome = transform_chain(steps: steps, payload: payload)
@@ -93,7 +99,7 @@ module Legion
           outcome.merge(result: final)
         end
 
-        def transform_by_name(name:, payload:, engine:, schema:, engine_options:)
+        def transform_by_name(name:, payload:, engine:, schema:, engine_options:, **)
           definition = Legion::Extensions::Transformer::Definitions.fetch(name: name)
           unless definition
             return { success: false, status: task_status(name: :transformer_failed), error: 'definition_not_found',
@@ -104,6 +110,7 @@ module Legion
             require 'legion/extensions/conditioner/client'
             condition = Legion::Extensions::Conditioner::Client.new.evaluate(conditions: definition[:conditions], values: payload)
             unless condition[:valid] == true
+              log.info '[transformer] named condition skipped'
               return { success: false, status: task_status(name: :skipped), reason: 'conditions_not_met', explanation: condition[:explanation] }
             end
           end
@@ -112,18 +119,18 @@ module Legion
                               schema: schema || definition[:schema], engine_options: engine_options, steps: definition[:steps])
           return outcome unless outcome[:success]
 
-          revision = Digest::SHA256.hexdigest(Legion::JSON.dump({ definition: definition, effective_revision: outcome[:definition_version] }))
+          revision = Digest::SHA256.hexdigest(json_dump({ definition: definition, effective_revision: outcome[:definition_version] }))
           outcome.merge(definition_version: revision)
         end
 
-        def parse_rendered(value:)
+        def parse_rendered(value:, **)
           # Plain text is a valid standalone result. A malformed JSON object or array is a rendering error.
           return value unless value.lstrip.start_with?('{', '[', '"') || value.strip.match?(/\A(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\z/)
 
-          Legion::JSON.load(value)
+          json_load(value)
         end
 
-        def validate_output!(result:, engine:)
+        def validate_output!(result:, engine:, **)
           if engine.to_s == 'llm' && !result.is_a?(Hash) && !result.is_a?(Array)
             raise Legion::Extensions::Transformer::InvalidTransformation,
                   'LLM output must be an object or array'
@@ -131,7 +138,7 @@ module Legion
           return unless result.is_a?(Array)
           raise Legion::Extensions::Transformer::InvalidTransformation, 'transform fanout requires an Array of Hashes' unless result.all?(Hash)
 
-          limit = Legion::Extensions::Transformer.settings[:execution].fetch(:max_fanout)
+          limit = settings[:execution][:max_fanout]
           unless limit.is_a?(Integer) && limit.positive?
             raise Legion::Extensions::Transformer::InvalidTransformation,
                   'transformer execution.max_fanout must be a positive Integer'

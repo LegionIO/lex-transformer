@@ -3,8 +3,6 @@
 require 'spec_helper'
 require 'amq/protocol'
 require 'tmpdir'
-require 'sequel'
-require 'sequel/extensions/migration'
 require 'legion/extensions/transformer/runners/transform'
 require 'legion/transport/exchanges/task'
 
@@ -20,20 +18,6 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   let(:received) { [] }
   let(:published_headers) { [] }
 
-  before(:context) do
-    @directory = Dir.mktmpdir('transformer-tasks')
-    @database = Sequel.sqlite(File.join(@directory, 'tasks.db'))
-    migrations = File.join(Gem.loaded_specs.fetch('legion-data').full_gem_path, 'lib/legion/data/migrations')
-    Sequel::Migrator.run(@database, migrations)
-    Sequel::Model.db = @database
-    %w[task extension runner function].each { |model| require "legion/data/models/#{model}" }
-  end
-
-  after(:context) do
-    @database.disconnect
-    FileUtils.remove_entry(@directory)
-  end
-
   before do
     Legion::Transport::Connection.setup
     @channel = Legion::Transport::Connection.session.create_channel
@@ -41,7 +25,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     @queue.bind('test', routing_key: 'test.receiver.deliver')
     @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
       published_headers << properties.headers
-      received << Legion::JSON.load(body)
+      received << json_load(body)
     end
   end
 
@@ -51,13 +35,23 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   end
 
   around do |example|
-    previous = Legion::Data::Connection.sequel
-    Legion::Data::Connection.sequel = @database
-    Legion::Settings.with_overlay(data: { connected: true }, transport: { messages: { encrypt: false } }) do
-      @database.transaction(rollback: :always, auto_savepoint: true) { example.run }
+    Dir.mktmpdir('transformer-tasks') do |directory|
+      configuration = { adapter: 'sqlite', connected: false, creds: { database: File.join(directory, 'tasks.db') },
+                        local: { enabled: false }, cache: { static_cache: false, auto_enable: false },
+                        migrations: { auto_migrate: true }, models: { autoload: true, continue_on_load_fail: false } }
+      previous = Legion::Settings.loader.settings[:data]
+      Legion::Settings.loader.settings[:data] = Legion::Settings::DeepMerge.deep_merge(previous, configuration)
+      begin
+        Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) do
+          Legion::Data.setup_global
+          example.run
+        ensure
+          Legion::Data.shutdown
+        end
+      ensure
+        Legion::Settings.loader.settings[:data] = previous
+      end
     end
-  ensure
-    Legion::Data::Connection.sequel = previous
   end
 
   def task_create(**values)
@@ -93,6 +87,53 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(received).to contain_exactly(include(args: { value: 3 }, function: 'deliver'))
   end
 
+  it 'retains the existing canonical receipt and native lineage through an identity mapping' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    receiver = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', queue: 'business',
+                                                  namespace: 'Proof::Business', routing_key: 'lex.proof.runners.business')
+    trigger = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'collect')
+    action = Legion::Data::Model::Function.create(runner_id: receiver.id, name: 'deliver')
+    chain = Legion::Data::Model::Chain.create(name: 'proof-chain')
+    relationship = Legion::Data::Model::Relationship.create(trigger_id: trigger.id, action_id: action.id, chain_id: chain.id,
+                                                            transformation: '$.results', options: json_dump({ engine: 'jsonpath' }))
+    receipt = { success: true, repository: 'example/project', events: [{ id: 'event-1' }] }
+    parent = task_create(function_id: trigger.id, status: 'task.completed', tenant_id: 'tenant-1', results: json_dump(receipt))
+    original = { repository: 'example/project' }
+    options = { function_id: action.id, function: 'deliver', runner_class: receiver.namespace,
+                runner_routing_key: 'lex.proof.runners.business.deliver', routing_key: 'task.subtask.transform',
+                parent_id: parent[:id], master_id: parent[:id],
+                chain_id: chain.id, relationship_id: relationship.id, tenant_id: 'tenant-1',
+                args: receipt, results: receipt, function_args: original, transformation: '$.results', engine: 'jsonpath' }
+    canonical = { message_type: 'transform', options: options }
+    task = task_create(function_id: action.id, parent_id: parent[:id], master_id: parent[:id], relationship_id: relationship.id, tenant_id: 'tenant-1',
+                       payload: json_dump(canonical), function_args: json_dump(receipt))
+    @queue.bind('lex.proof', routing_key: options[:runner_routing_key])
+
+    expect(runner.transform(task_id: task[:id], **options)).to include(success: true, args: receipt)
+    stored = Legion::Data::Model::Task[task[:id]]
+    expect(json_load(stored.payload)).to eq(canonical.merge(options: options.merge(task_id: task[:id],
+                                                                                   definition_version: received.first[:definition_version],
+                                                                                   schema: nil, engine_options: {})))
+    expect(json_load(stored.function_args)).to eq(json_load(Legion::Data::Model::Task[parent[:id]].results))
+    expect(received).to contain_exactly(include(options.slice(:function_id, :function, :parent_id, :master_id, :chain_id, :relationship_id, :tenant_id)
+                                                     .merge(task_id: task[:id], args: receipt)))
+  end
+
+  it 'preserves the native Task template binding only for enabled ERB operations' do
+    task = task_create
+    engine = Legion::Extensions::Transformer::Engines::Erb.new
+    template = '<%= task.status %>'
+    RSpec::Mocks.with_temporary_scope do
+      Legion::Settings.with_overlay(extensions: { transformer: { allow_trusted_engines: false } }) do
+        expect(Legion::Data::Model::Task).not_to receive(:[])
+        expect { engine.render(template, { task_id: task[:id] }) }.to raise_error(Legion::Extensions::Transformer::InvalidTransformation)
+      end
+    end
+    expect(engine.render(template, { task_id: task[:id] })).to eq('transformer.queued')
+    expect(Legion::Data::Model::Task[task[:id]].status).to eq('transformer.queued')
+    expect(received).to be_empty
+  end
+
   it 'records scalar client output as a failed stage without dispatch' do
     task = task_create
     result = runner.transform(transformation: 'value', engine: :jsonpath, args: { value: 'plain text' }, task_id: task[:id], **target)
@@ -107,8 +148,8 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     children = Legion::Data::Model::Task.where(parent_id: parent[:id]).order(:id).all.map(&:values)
     expect(first).to include(success: true, durable: false)
     expect(children.size).to eq(2)
-    expect(children.map { |child| Legion::JSON.load(child[:function_args]) }).to eq([{ id: 1 }, { id: 2 }])
-    expect(children.map { |child| Legion::JSON.load(child[:payload])[:args] }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children.map { |child| json_load(child[:function_args]) }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children.map { |child| json_load(child[:payload])[:args] }).to eq([{ id: 1 }, { id: 2 }])
     expect(children).to all(include(status: 'task.queued', master_id: parent[:id], depth: 1))
     expect(received.map { |message| message[:args] }).to eq([{ id: 1 }, { id: 2 }])
     expect(received.map { |message| message[:task_id] }).to eq(children.map { |child| child[:id] })
@@ -134,7 +175,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(outcome).to include(success: true, durable: false)
     expect(children.size).to eq(2)
     expect(children.map(&:id).uniq.size).to eq(2)
-    expect(children.map { |child| Legion::JSON.load(child.function_args) }).to eq([{ id: 1 }, { id: 2 }])
+    expect(children.map { |child| json_load(child.function_args) }).to eq([{ id: 1 }, { id: 2 }])
     expect(children.map(&:values)).to all(include(status: 'task.queued', parent_id: nil, master_id: nil, depth: 1))
     expect(received.map { |message| message[:task_id] }).to eq(children.map(&:id))
     expect(received.map { |message| message[:args] }).to eq([{ id: 1 }, { id: 2 }])
@@ -164,8 +205,8 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(received.first).to include(metadata.merge(task_id: task[:id], args: { final: 'input' }))
     stored = Legion::Data::Model::Task[task[:id]].values
     expect(stored[:status]).to eq('task.queued')
-    expect(Legion::JSON.load(stored[:function_args])).to eq(final: 'input')
-    expect(Legion::JSON.load(stored[:payload])).to include(metadata.merge(definition_version: outcome[:definition_version]))
+    expect(json_load(stored[:function_args])).to eq(final: 'input')
+    expect(json_load(stored[:payload])).to include(metadata.merge(definition_version: outcome[:definition_version]))
   end
 
   it 'keeps rendered identity and routing fields inside business arguments' do
@@ -184,7 +225,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(received).to be_empty
     stored = Legion::Data::Model::Task[task[:id]].values
     expect(stored[:status]).to eq('transformer.validation_failed')
-    expect(Legion::JSON.load(stored[:results])).to include(success: false, status: 'transformer.validation_failed')
+    expect(json_load(stored[:results])).to include(success: false, status: 'transformer.validation_failed')
   end
 
   it 'records rendering errors without publishing a target' do

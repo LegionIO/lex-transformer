@@ -11,13 +11,16 @@ module Legion
             :liquid
           end
 
-          def render(source = nil, values = nil, template: source, payload: values, **)
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
+
+            template, payload = args.empty? ? options.values_at(:template, :payload) : args
             require 'liquid'
             liquid_template = ::Liquid::Template.parse(template)
             liquid_template.render(stringify_keys(payload))
           end
-
-          private
 
           def stringify_keys(hash)
             hash.each_with_object({}) do |(k, v), result|

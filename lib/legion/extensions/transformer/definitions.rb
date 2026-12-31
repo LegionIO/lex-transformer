@@ -7,14 +7,23 @@ module Legion
     module Transformer
       class Definitions
         class << self
+          include Legion::Settings::Helper
+
+          def segments(**) = [:transformer]
+
           def fetch(key = nil, name: key, **)
             entries = definitions
-            raw = entries.fetch(name.to_sym) { entries[name.to_s] }
+            raw = entries.fetch(name) do
+              case name
+              when String then entries[name.to_sym]
+              when Symbol then entries[name.to_s]
+              end
+            end
             return if raw.nil?
             raise Legion::Extensions::Transformer::InvalidTransformation, "transformer definition #{name} must be a Hash" unless raw.is_a?(Hash)
 
             definition = raw.transform_keys(&:to_sym)
-            definition[:engine] = definition[:engine].to_sym if key && definition[:engine]
+            definition[:engine] = definition[:engine].to_sym if definition[:engine]
             definition[:engine_options] = merge_options(definition)
             definition
           end
@@ -30,12 +39,10 @@ module Legion
             options.transform_keys(&:to_sym).merge(overrides.transform_keys(&:to_sym))
           end
 
-          private
-
           def definitions
             legacy = Legion::Settings[:'lex-transformer']
             previous = legacy && (legacy[:definitions] || legacy['definitions'])
-            configured = Legion::Extensions::Transformer.settings.fetch(:definitions)
+            configured = settings[:definitions]
             unless configured.is_a?(Hash) && (previous.nil? || previous.is_a?(Hash))
               raise Legion::Extensions::Transformer::InvalidTransformation,
                     'transformer definitions must be a Hash'

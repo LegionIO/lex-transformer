@@ -89,7 +89,7 @@ RSpec.describe Legion::Extensions::Transformer::Client do
   end
 
   it 'enforces string-keyed settings schema fields and supported type names' do
-    schema = Legion::JSON.load('{"required_keys":["name"],"types":{"age":"integer"}}')
+    schema = json_load('{"required_keys":["name"],"types":{"age":"integer"}}')
     missing = client.transform(transformation: '{"age":2}', schema: schema, payload: {})
     wrong_type = client.transform(transformation: '{"name":"Alice","age":"2"}', schema: schema, payload: {})
     valid = client.transform(transformation: '{"name":"Alice","age":2}', schema: schema, payload: {})
@@ -125,6 +125,25 @@ RSpec.describe Legion::Extensions::Transformer::Client do
     it 'does not render when the condition returns valid false' do
       definition[:transformation] = '{"value":"<%= raise "executed" %>"}'
       expect(client.transform(name: 'gated', payload: { allowed: false })).to include(success: false, status: 'task.skipped')
+    end
+
+    it 'preserves the legacy all verdict for missing and null facts' do
+      condition[:all].first.replace(fact: 'allowed', operator: 'is_true')
+      [{}, { allowed: nil }].each do |payload|
+        expect(client.transform(name: 'gated', payload: payload)).to include(success: true, result: { accepted: true })
+      end
+    end
+
+    it 'uses the native verdict once even when its raw explanation disagrees' do
+      condition.replace(any: [{ fact: 'allowed', operator: 'is_true' }])
+      native = Legion::Extensions::Conditioner::Client.new
+      expect(Legion::Extensions::Conditioner::Client).to receive(:new).once.and_return(native)
+      expect(native).to receive(:evaluate).with(conditions: condition, values: { allowed: 0 }).once.and_wrap_original do |evaluate, **input|
+        tuple = evaluate.call(**input)
+        expect(tuple).to include(valid: false, explanation: include(valid: true, rules: [include(actual: 0, result: 0)]))
+        tuple
+      end
+      expect(client.transform(name: 'gated', payload: { allowed: 0 })).to include(success: false, status: 'task.skipped')
     end
 
     it 'never fails open for a malformed condition' do

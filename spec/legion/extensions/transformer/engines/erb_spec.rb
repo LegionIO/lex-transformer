@@ -27,6 +27,12 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Erb do
       expect(engine.render(template: template, payload: input)).to eq('world/2.0/trace/business-kind')
     end
 
+    it 'preserves the native root settings template binding' do
+      Legion::Settings.with_overlay(template_example: { value: 'configured' }) do
+        expect(engine.render('<%= settings[:template_example][:value] %>', {})).to eq('configured')
+      end
+    end
+
     it 'handles templates without variables' do
       result = engine.render(template: 'static text', payload: {})
       expect(result).to eq('static text')

@@ -1,12 +1,11 @@
 # frozen_string_literal: true
 
-require_relative 'lib/legion/extensions/transformer/version'
+require File.expand_path('lib/legion/extensions/transformer/version', __dir__)
 
 Gem::Specification.new do |spec|
   spec.name          = 'lex-transformer'
   spec.version       = Legion::Extensions::Transformer::VERSION
-  spec.authors       = ['Esity']
-  spec.email         = ['matthewdiverson@gmail.com']
+  spec.authors       = ['LegionIO maintainers']
 
   spec.summary       = 'Payload transformation engine for LegionIO task chains'
   spec.description   = 'Template-based payload transformation between tasks with multiple engines, schema validation, and composition'
@@ -26,6 +25,8 @@ Gem::Specification.new do |spec|
   end
   spec.require_paths = ['lib']
 
+  spec.add_dependency 'legion-cache',     '>= 1.3.11'
+  spec.add_dependency 'legion-crypt',     '>= 1.4.9'
   spec.add_dependency 'legion-data',      '>= 1.11.0'
   spec.add_dependency 'legion-json',      '>= 1.2.1'
   spec.add_dependency 'legion-logging',   '>= 1.3.2'

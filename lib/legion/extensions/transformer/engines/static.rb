@@ -11,7 +11,12 @@ module Legion
             :static
           end
 
-          def render(source = nil, _values = nil, template: source, **)
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
+
+            template, _payload = args.empty? ? options.values_at(:template, :payload) : args
             template
           end
         end

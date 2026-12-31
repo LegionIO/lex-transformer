@@ -1,14 +1,24 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-name = 'transformer'
-require "./lib/legion/extensions/#{name}/version"
-version = Legion::Extensions::Transformer::VERSION
+require 'legion/logging'
+require File.expand_path('lib/legion/extensions/transformer/version', __dir__)
 
-puts "Building docker image for Legion v#{version}"
-system("docker build --tag legionio/lex-#{name}:v#{version} .")
-puts 'Pushing to hub.docker.com'
-system("docker push legionio/lex-#{name}:v#{version}")
-system("docker tag legionio/lex-#{name}:v#{version} legionio/lex-#{name}:latest")
-system("docker push legionio/lex-#{name}:latest")
-puts 'completed'
+Legion::Extensions::Transformer.extend(Legion::Logging::Helper)
+
+image = "legionio/lex-transformer:v#{Legion::Extensions::Transformer::VERSION}"
+latest = 'legionio/lex-transformer:latest'
+commands = [
+  ['build', '--tag', image, '.'],
+  ['push', image],
+  ['tag', image, latest],
+  ['push', latest]
+]
+commands.each do |arguments|
+  Legion::Extensions::Transformer.log.info "Docker #{arguments.join(' ')}"
+  next if system('docker', *arguments)
+
+  Legion::Extensions::Transformer.log.error "Docker #{arguments.first} failed"
+  exit 1
+end
+Legion::Extensions::Transformer.log.info 'Docker publication completed'

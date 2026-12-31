@@ -5,12 +5,15 @@ require 'legion/extensions/transformer/engines/registry'
 
 RSpec.describe Legion::Extensions::Transformer::Engines::Registry do
   it 'retains positional lookup, detection and rendering alongside keyword calls' do
-    expect(described_class.fetch('static').render('{}', {})).to eq('{}')
+    expect(described_class.fetch('static').render('{}', {}, template: 'shadow', payload: { changed: true })).to eq('{}')
     expect(described_class.detect('{}')).to equal(described_class.fetch(name: :static))
-    expect(described_class.detect('<%= value %>').render('<%= value %>', { value: 4 })).to eq('4')
+    expect(described_class.detect('<%= value %>').render('<%= value %>', { value: 4 }, template: 'shadow', payload: { value: 9 })).to eq('4')
     expect(described_class.fetch(:liquid).render('{{ name }}', { name: 'Ada' })).to eq('Ada')
     expect(described_class.fetch(:jsonpath).render('name', { name: 'Ada' })).to eq('Ada')
     expect { described_class.fetch(:missing) }.to raise_error(ArgumentError, /Unknown engine/)
+    expect { Legion::Extensions::Transformer::Engines::Base.new.render('missing payload') }.to raise_error(ArgumentError)
+    expect { Legion::Extensions::Transformer::Engines::Base.new.render('template', {}) }.to raise_error(NotImplementedError)
+    expect { Legion::Extensions::Transformer::Engines::Base.new.render(template: 'template', payload: {}) }.to raise_error(NotImplementedError)
   end
 
   it 'resets registrations without changing the configured engine grants' do
@@ -21,6 +24,10 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Registry do
     expect { local.fetch(:static) }.to raise_error(ArgumentError, /Unknown engine/)
     local.register(engine_class: Legion::Extensions::Transformer::Engines::Static)
     expect(local.fetch(name: :static).name).to eq(:static)
+    with_lookup = Class.new do
+      define_method(:name) { local.fetch(:static).name }
+    end
+    expect(local.register(with_lookup)).to be_a(with_lookup)
   end
 
   it 'rejects trusted engine settings that are not an Array' do
@@ -95,13 +102,13 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Registry do
         def name = :custom
 
         def render(_template, _payload, **)
-          { success: false, error: 'unavailable', message: 'no source' }
+          { success: false, reason: 'unavailable', message: 'no source' }
         end
       end
       Legion::Extensions::Transformer::Engines::Registry.register(engine)
       steps = [{ transformation: 'Run', engine: :custom, schema: { required: ['key'] } }, { transformation: 'Next', engine: :unknown }]
       result = client.transform_chain(steps: steps, payload: {})
-      expect(result).to include(success: false, status: 'transformer.failed', error: 'unavailable', message: 'no source')
+      expect(result).to include(success: false, status: 'transformer.failed', reason: 'unavailable', message: 'no source')
     end
   end
 end

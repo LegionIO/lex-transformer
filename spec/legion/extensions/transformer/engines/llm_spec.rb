@@ -59,6 +59,6 @@ RSpec.describe Legion::Extensions::Transformer::Engines::Llm do
   it 'parses structured responses through the same JSON boundary' do
     allow(provider).to receive(:structured).and_return(response.new("```json\n{\"summary\":\"ok\"}\n```"))
     result = engine.render(template: 'Summarize', payload: {}, structured: true, schema: { type: 'object' })
-    expect(Legion::JSON.load(result)).to eq(summary: 'ok')
+    expect(json_load(result)).to eq(summary: 'ok')
   end
 end

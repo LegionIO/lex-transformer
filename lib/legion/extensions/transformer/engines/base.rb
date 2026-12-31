@@ -7,7 +7,11 @@ module Legion
     module Transformer
       module Engines
         class Base
-          def render(source = nil, values = nil, template: source, payload: values, **)
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
+
             raise NotImplementedError, "#{self.class}#render must be implemented"
           end
 

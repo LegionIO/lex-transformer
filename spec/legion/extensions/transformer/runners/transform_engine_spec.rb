@@ -25,7 +25,7 @@ RSpec.describe 'Transformer stage publication' do
     @queue.bind('test', routing_key: 'test.receiver.deliver')
     @queue.subscribe(manual_ack: false) do |_delivery, properties, body|
       published_headers << properties.headers
-      received << Legion::JSON.load(body)
+      received << json_load(body)
     end
   end
 
@@ -65,7 +65,8 @@ RSpec.describe 'Transformer stage publication' do
 
   it 'retains the public Ruby methods and keeps dispatch helpers out of runner discovery' do
     runner_module = Legion::Extensions::Transformer::Runners::Transform
-    expect(runner_module.public_instance_methods(false)).to contain_exactly(:transform, :transform_chain)
+    expect(runner_module.public_instance_methods(false) | runner_module.methods(false)).to contain_exactly(:transform, :transform_chain)
+    expect(runner_module.private_instance_methods(false)).to be_empty
     expect(runner.render_transformation('{"name":"<%= name %>"}', { name: 'Ada' })).to eq(name: 'Ada')
     runner.dispatch_transformed(target.merge(args: { value: 1 }))
     runner.dispatch_multiplied(target.merge(args: [{ value: 2 }, { value: 3 }]))
@@ -106,13 +107,22 @@ RSpec.describe 'Transformer stage publication' do
 
   it 'executes named conditions with the real Conditioner client and never fails open' do
     definition = { transformation: '{"accepted":true}', conditions: { all: [{ fact: 'allowed', operator: 'equal', value: true }] } }
+    metadata = { task_id: 17, parent_id: 11, master_id: 5, chain_id: 4, relationship_id: 9 }
     Legion::Settings.with_overlay(extensions: { transformer: { definitions: { gate: definition } } }) do
-      expect(runner.transform(name: 'gate', args: { allowed: true }, **target)).to include(success: true)
-      expect(runner.transform(name: 'gate', args: { allowed: false }, **target)).to include(success: false)
+      expect(runner.transform(name: 'gate', args: { allowed: true }, **target, **metadata)).to include(success: true)
+      expect(runner.transform(name: 'gate', args: { allowed: false }, **target, **metadata)).to include(success: false, status: 'task.skipped')
       definition[:conditions][:all].first[:operator] = 'invalid'
-      expect(runner.transform(name: 'gate', args: { allowed: true }, **target)).to include(success: false)
+      expect(runner.transform(name: 'gate', args: { allowed: true }, **target, **metadata)).to include(success: false, status: 'transformer.failed')
+      definition[:conditions] = {}
+      expect(runner.transform(name: 'gate', args: {}, **target, **metadata)).to include(success: false, status: 'transformer.failed')
+
+      definition[:conditions] = { all: [{ fact: 'allowed', operator: 'is_true' }, nil] }
+      native = Legion::Extensions::Conditioner::Client.new
+      expect(Legion::Extensions::Conditioner::Client).to receive(:new).once.and_return(native)
+      expect(native).to receive(:evaluate).once.and_call_original
+      expect { runner.transform(name: 'gate', args: { allowed: false }, **target, **metadata) }.to raise_error(NoMethodError)
     end
-    expect(received.map { |message| message[:args] }).to eq([{ accepted: true }])
+    expect(received).to contain_exactly(include(metadata.merge(target).merge(args: { accepted: true })))
   end
 
   it 'raises a rejected publication rather than reporting a successful handoff' do

@@ -11,11 +11,14 @@ module Legion
             :jsonpath
           end
 
-          def render(source = nil, values = nil, template: source, payload: values, **)
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
+
+            template, payload = args.empty? ? options.values_at(:template, :payload) : args
             extract(template, payload)
           end
-
-          private
 
           def extract(path, data)
             path = path.delete_prefix('$.') if path.start_with?('$.')

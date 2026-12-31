@@ -4,10 +4,11 @@ require 'spec_helper'
 
 RSpec.describe Legion::Extensions::Transformer::Definitions do
   it 'loads JSON-backed definitions from live extension settings' do
-    config = Legion::JSON.load('{"extensions":{"transformer":{"definitions":{"notice":{"transformation":"{}","engine":"static"}}}}}')
+    config = json_load('{"extensions":{"transformer":{"definitions":{"notice":{"transformation":"{}","engine":"static"}}}}}')
     Legion::Settings.with_overlay(config) do
-      expect(described_class.fetch(name: 'notice')).to include(transformation: '{}', engine: 'static')
+      expect(described_class.fetch(name: 'notice')).to include(transformation: '{}', engine: :static)
       expect(described_class.fetch(name: 'missing')).to be_nil
+      expect(described_class.fetch(nil)).to be_nil
       expect(described_class.names).to eq([:notice])
     end
   end
@@ -25,6 +26,8 @@ RSpec.describe Legion::Extensions::Transformer::Definitions do
       expect(described_class.names).to contain_exactly('original', :notice)
       expect(described_class.fetch(:notice)).to include(transformation: '{"new":true}', engine_options: {})
       client = Legion::Extensions::Transformer::Client.new
+      expect(Legion::Extensions::Conditioner::Client).not_to receive(:new)
+      expect(client.transform(name: 'notice', payload: {})).to include(success: true, result: { new: true })
       expect(client.transform(name: 'original', payload: {})).to include(success: true, result: { old: true })
     end
   end

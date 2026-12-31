@@ -2,6 +2,7 @@
 
 require 'legion/extensions/transformer/version'
 require 'legion/settings'
+require 'legion/json/helper'
 
 module Legion
   module Extensions

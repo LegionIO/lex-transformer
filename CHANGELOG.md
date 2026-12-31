@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.4.5] - 2026-12-31
+
+### Fixed
+- Preserve the original template-first/payload-second positional engine calls, including positional precedence over extra keyword options, alongside keyword-only calls and required-pair argument validation.
+- Use native Settings helpers with the Transformer owner segments for SDK, registry and engine settings; preserve live overlays and published template settings/Task bindings.
+- Preserve the existing canonical Task payload container, mapping rule, original result/input and lineage during Hash handoff; retain flat legacy snapshot shape without adding a second envelope.
+- Restore the released Cache/Crypt package dependencies used by established template integrations without requiring their services or adding sibling selectors.
+- Retain custom-engine failure Hashes without an error field, empty-schema no-op behavior and native Ruby Class/Module schema types. Arbitrary string type names still fail clearly.
+- Cover the real Conditioner consumer verdict/raw-diagnostic distinction, absent/null conditions, original failure controls and native diagnostic exceptions without retries or extra task publication.
+
+### Upgrade notes
+- ERB remains disabled by default in this PR, a deliberate difference from released 0.3.8. Enable only administrator-owned templates with `extensions.transformer.allow_trusted_engines: true`, retain an `erb: true` engine grant and the existing operation controls. No new role, capability or trust switch is introduced.
+- An enabled ERB template receives the original native Task model and root Settings binding. Denied ERB calls do not render or look up the Task binding. This release does not claim complete behavioral compatibility with 0.3.8 or durable exactly-once handoff.
+
 ## [0.4.4] - 2026-12-31
 
 ### Fixed

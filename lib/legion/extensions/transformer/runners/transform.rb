@@ -8,7 +8,10 @@ module Legion
     module Transformer
       module Runners
         module Transform
-          extend self
+          # Host helpers are optional for standalone SDK loading; autobuild
+          # supplies this same native mixin when the host loads the extension.
+          include Legion::Extensions::Helpers::Lex if defined?(Legion::Extensions::Helpers::Lex)
+          extend Legion::Extensions::Transformer::Runners::Transform
 
           include Legion::Settings::Helper
           include Legion::Transport::Task::Protocol::Helper
@@ -16,6 +19,7 @@ module Legion
           include Legion::Extensions::Transformer::Helpers::Dispatch
 
           def transform(transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil, **payload)
+            log.info "[transformer] stage starting task_id=#{payload[:task_id]} function_id=#{payload[:function_id]}"
             task = transform_task(task_id: payload[:task_id])
             stopped = transformer_stopped(task: task) if task
             return stopped if stopped
@@ -29,7 +33,8 @@ module Legion
               stopped = transformer_stopped(task: task.refresh) if task
               return stopped if stopped
 
-              task&.update(status: outcome.fetch(:status), results: Legion::JSON.dump(outcome))
+              log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
+              task&.update(status: outcome.fetch(:status), results: json_dump(outcome))
               return outcome.merge(task_id: payload[:task_id], durable: false)
             end
 
@@ -49,16 +54,6 @@ module Legion
             return outcome unless outcome[:success]
 
             outcome.fetch(:result).merge(success: true)
-          end
-
-          private
-
-          def validate_task_output(outcome:)
-            return outcome unless outcome[:success]
-            return outcome if outcome[:result].is_a?(Hash) || outcome[:result].is_a?(Array)
-
-            log.warn '[transformer] task rejected because rendered arguments must be a Hash or an Array of Hashes'
-            { success: false, status: task_status(name: :transformer_failed), error: 'transform output must be a Hash or an Array of Hashes' }
           end
         end
       end

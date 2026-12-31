@@ -17,6 +17,7 @@ FileUtils.mkdir_p('tmp')
 Legion::Logging.setup(log_file: 'tmp/spec.log', log_stdout: false, async: false)
 
 RSpec.configure do |config|
+  config.include Legion::JSON::Helper
   config.example_status_persistence_file_path = '.rspec_status'
   config.disable_monkey_patching!
   config.expect_with(:rspec) { |c| c.syntax = :expect }

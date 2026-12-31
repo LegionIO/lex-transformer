@@ -12,32 +12,35 @@ module Legion
       module Engines
         class Llm < Legion::Extensions::Transformer::Engines::Base
           include Legion::Logging::Helper
+          include Legion::JSON::Helper
+          include Legion::Settings::Helper
+
+          def segments(**) = [:transformer]
 
           def name
             :llm
           end
 
-          def render(*args, template: nil, payload: nil, **opts)
-            raise ArgumentError, 'provide the prompt and payload together' unless args.empty? || args.size == 2
+          def render(*args, **opts)
+            raise ArgumentError, 'provide the prompt and payload together' unless args.size == 2 || (args.empty? && opts.key?(:template) && opts.key?(:payload))
             # A prompt or version file can define the namespace before the optional runtime loads.
             raise 'Legion::LLM is not available or not started' unless defined?(Legion::LLM.started?) && Legion::LLM.started?
 
-            template, payload = args unless args.empty?
+            template, payload = args.empty? ? opts.values_at(:template, :payload) : args
+            opts = opts.except(:template, :payload)
             legacy = Legion::Settings[:'lex-transformer']
             previous = legacy && (legacy[:llm] || legacy['llm'])
-            options = Legion::Extensions::Transformer.settings.fetch(:llm).merge(previous.to_h.transform_keys(&:to_sym)).merge(opts)
+            options = settings[:llm].merge(previous.to_h.transform_keys(&:to_sym)).merge(opts)
             retries = Integer(options.fetch(:max_retries), exception: false)
             raise Legion::Extensions::Transformer::InvalidTransformation, 'max_retries must be a nonnegative integer' unless retries && !retries.negative?
 
             generate(prompt: template, payload: payload, options: options, retries: retries, raise_errors: args.empty?)
           end
 
-          private
-
-          def generate(prompt:, payload:, options:, retries:, raise_errors:)
+          def generate(prompt:, payload:, options:, retries:, raise_errors:, **)
             (0..retries).each do |attempt|
               content = extract_response(chat: call_llm(prompt: prompt, payload: payload, opts: options, attempt: attempt))
-              Legion::JSON.load(content)
+              json_load(content)
               return content
             rescue Timeout::Error, IOError, Errno::ECONNREFUSED, Errno::ECONNRESET, Legion::JSON::ParseError => e
               handle_exception(e, level: :warn, handled: attempt < retries || !raise_errors, operation: 'transformer.llm.render')
@@ -60,8 +63,9 @@ module Legion
             end
           end
 
-          def call_llm(prompt:, payload:, opts:, attempt:)
-            context = Legion::JSON.dump(payload)
+          def call_llm(prompt:, payload:, opts:, attempt:, **)
+            log.unknown "[transformer] inference requested attempt=#{attempt} structured=#{opts[:structured] == true}"
+            context = json_dump(payload)
             llm_opts = opts.slice(:model, :provider, :temperature, :caller).compact
             llm_opts[:system] = opts[:system_prompt] if opts[:system_prompt]
             message = "#{prompt}\n\nPayload:\n```json\n#{context}\n```"
@@ -74,11 +78,11 @@ module Legion
             Legion::LLM.chat(message: message, **llm_opts)
           end
 
-          def extract_response(chat:)
+          def extract_response(chat:, **)
             if chat.is_a?(Hash) && chat.key?(:valid)
               raise Legion::Extensions::Transformer::InvalidTransformation, chat[:error] || 'structured output failed' unless chat[:valid] == true
 
-              return Legion::JSON.dump(chat.fetch(:data))
+              return json_dump(chat.fetch(:data))
             end
 
             content = if chat.respond_to?(:message)
