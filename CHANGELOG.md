@@ -3,6 +3,7 @@
 ## [0.4.5] - 2026-12-31
 
 ### Fixed
+- Log ordinary negative-condition skips at info while retaining warning/error visibility for invalid or failed stages.
 - Preserve the original template-first/payload-second positional engine calls, including positional precedence over extra keyword options, alongside keyword-only calls and required-pair argument validation.
 - Use native Settings helpers with the Transformer owner segments for SDK, registry and engine settings; preserve live overlays and published template settings/Task bindings.
 - Preserve the existing canonical Task payload container, mapping rule, original result/input and lineage during Hash handoff; retain flat legacy snapshot shape without adding a second envelope.

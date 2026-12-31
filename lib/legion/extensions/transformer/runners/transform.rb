@@ -33,7 +33,11 @@ module Legion
               stopped = transformer_stopped(task: task.refresh) if task
               return stopped if stopped
 
-              log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
+              if outcome[:status] == task_status(name: :skipped)
+                log.info "[transformer] stage skipped task_id=#{payload[:task_id]}"
+              else
+                log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
+              end
               task&.update(status: outcome.fetch(:status), results: json_dump(outcome))
               return outcome.merge(task_id: payload[:task_id], durable: false)
             end
