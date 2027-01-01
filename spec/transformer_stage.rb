@@ -57,8 +57,13 @@ module TransformerStage
     Legion::Data::Model::Task.insert(id: 12, status: 'transformer.queued', payload: json_dump(dispatch), function_args: json_dump(results),
                                      tenant_id: tenant, parent_id: 11, master_id: 10, relationship_id: 5, depth: 2, task_delay: 0,
                                      function_id: action[:id], idempotency_key: key, bound_submission_key: key)
-    message = Legion::Transport::Messages::SubTask.new(**options.except(:exchange))
-    json_load(message.encode_message).merge(json_load(json_dump(message.headers)), routing_key: message.routing_key)
+    decoded_transform(**options.except(:exchange))
+  end
+
+  def decoded_transform(**)
+    message = Legion::Transport::Messages::SubTask.new(**)
+    headers = AMQ::Protocol::Table.decode(AMQ::Protocol::Table.encode(message.headers))
+    json_load(message.encode_message).merge(headers.transform_keys(&:to_sym), routing_key: message.routing_key)
   end
 
   def managed_child

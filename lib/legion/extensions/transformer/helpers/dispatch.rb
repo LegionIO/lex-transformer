@@ -34,42 +34,31 @@ module Legion
           end
 
           def dispatch_hash(options:, stage: nil, task: nil, **)
-            if stage&.claimed?
-              stopped = stage.prepare(args: options[:args], definition_version: options[:definition_version])
-              return stopped if stopped
-
-              stage.sending!
-              return stage.confirm(receipt: send_task(**options, stage: stage))
-            end
-
             task ||= transform_task(task_id: options[:task_id])
             return unavailable_task(task_id: options[:task_id]) if options[:task_id] && !task
+            return send_task(**options) unless task
 
-            if task
-              stopped = transformer_stopped(task: task) || save_legacy_handoff(task: task, options: options)
-              return stopped if stopped
-            end
-            send_task(**options)
+            stopped = transformer_stopped(task: task)
+            return stopped if stopped
+
+            stage ||= Legion::Extensions::Transformer::Helpers::Stage.new
+            stopped = if stage.bound?
+                        stage.prepare(args: options[:args], definition_version: options[:definition_version])
+                      else
+                        return unavailable_task(task_id: task[:id], reason: :stage_identity_mismatch) if bound_task?(task: task)
+
+                        stage.prepare_legacy(task: task, options: options, message: destination_message(**options))
+                      end
+            return stopped if stopped
+
+            stage.sending!
+            stage.confirm(receipt: send_task(**options, stage: stage))
           rescue Legion::Transport::PublishRejected, Legion::Transport::EncryptionNotReady, Legion::Transport::PayloadTooLarge,
                  Legion::Transport::TenantQuota::QuotaExceededError, Legion::Transport::Settings::ConfigurationError => e
             stage.rejected(error: e) if stage&.claimed?
             raise
-          end
-
-          def save_legacy_handoff(task:, options:, **)
-            log.debug "[transformer] preparing handoff task_id=#{options[:task_id]} function_id=#{options[:function_id]}"
-            stored = task[:payload]
-            stored = json_load(stored) if stored.is_a?(String)
-            stored = {} unless stored.is_a?(Hash)
-            return unavailable_task(task_id: task[:id], reason: :stage_identity_mismatch) if bound_task?(task: task, stored: stored)
-
-            stored = if stored.key?(:message_type) && stored[:options].is_a?(Hash)
-                       stored.merge(options: stored[:options].merge(options))
-                     else
-                       stored.merge(options)
-                     end
-            values = { status: task_status(name: :queued), function_args: json_dump(options[:args]), payload: json_dump(stored) }
-            update_transform_task(task: task, values: values)
+          ensure
+            stage&.recover
           end
 
           def bound_task?(task:, stored: nil, **)
@@ -134,16 +123,20 @@ module Legion
             return unavailable_task(task_id: opts[:task_id]) if opts[:task_id] && !task
             return unavailable_task(task_id: opts[:task_id], reason: :stage_identity_mismatch) if task && bound_task?(task: task)
 
+            destination_message(**opts).publish!
+          end
+
+          def destination_message(**opts)
             options = opts.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id, :args)
             # Match the body on the wire. AMQP tables cannot encode Ruby schema classes.
             schema_fields = options.slice(:schema, :engine_options).compact.reject { |_, value| value == {} }
             options.merge!(json_load(json_dump(schema_fields))) unless schema_fields.empty?
             options[:runner_class] = options[:runner_class].name if options[:runner_class].is_a?(Module)
-            return Legion::Extensions::Transformer::Transport::Messages::Message.new(**options).publish! if Legion::Data.connected? && options[:function_id]
+            return Legion::Extensions::Transformer::Transport::Messages::Message.new(**options) if Legion::Data.connected? && options[:function_id]
 
             route = options.fetch(:runner_routing_key)
             exchange = route.include?('.runners.') ? route.rpartition('.runners.').first : route.partition('.').first
-            Legion::Transport::Messages::Task.new(**options, routing_key: route, exchange: exchange).publish!
+            Legion::Transport::Messages::Task.new(**options, routing_key: route, exchange: exchange)
           end
 
           def validate_task_output(outcome:, bound: false, **)

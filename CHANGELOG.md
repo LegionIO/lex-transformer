@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.7] - 2027-01-01
+
+### Fixed
+- Validate mapped output before claiming a tracked Hash handoff. Persist rendering and schema failures against the original Task without entering dispatch.
+- Recognize retained flat scheduled mappings and verify saved inputs, mapping options and destination on unbound deliveries. Use the original Task for the dispatch claim, confirmed send, conditional retry after definite rejection and hold after uncertain publication.
+
 ## [0.4.6] - 2026-12-31
 
 ### Fixed

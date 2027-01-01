@@ -29,17 +29,17 @@ module Legion
             refused = stage.admit(task: task, packet: payload, request: request)
             return refused if refused
 
-            if stage.claimed?
+            if stage.bound?
               payload = stage.input
               request = stage.request
               transformer_check_dispatch!(envelope: payload)
             end
             context = payload[:args].is_a?(Hash) ? payload[:args].merge(payload) : payload
             outcome = Legion::Extensions::Transformer::Client.new.transform(payload: context, **request)
-            outcome = validate_task_output(outcome: outcome, bound: stage.claimed?)
+            outcome = validate_task_output(outcome: outcome, bound: stage.bound?)
             unless outcome[:success]
               log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
-              return stage.settle(outcome: outcome) if stage.claimed?
+              return stage.settle(outcome: outcome) if stage.bound?
 
               stopped = update_transform_task(task: task, values: { status: outcome.fetch(:status), results: json_dump(outcome) }) if task
               return stopped if stopped
@@ -56,8 +56,6 @@ module Legion
           rescue StandardError => e
             handle_exception(e, level: :error, handled: false, operation: 'transformer.transform', task_id: payload[:task_id])
             raise
-          ensure
-            stage&.recover
           end
 
           def transform_chain(steps:, **payload)

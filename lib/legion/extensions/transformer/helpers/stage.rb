@@ -37,16 +37,20 @@ module Legion
 
             @original = self.class.snapshot(task: task)
             @dispatch = stored(row: @original)
-            return unless managed?(candidate: candidate, packet: packet)
+            unless managed?(candidate: candidate, packet: packet)
+              return blocked unless legacy_input?(packet: packet, request: request)
+
+              return
+            end
             return blocked(reason: :stage_storage_unavailable) unless storage_ready?
 
-            claim(packet: packet, request: request)
+            validate_bound(packet: packet, request: request)
           rescue Legion::JSON::ParseError => e
             handle_exception(e, level: :warn, operation: :read_transform_stage, task_id: @id)
             blocked
           end
 
-          def claim(packet:, request:, **)
+          def validate_bound(packet:, request:, **)
             return blocked unless @dispatch.is_a?(Hash) && @dispatch[:options].is_a?(Hash)
             return blocked unless @dispatch[:relationship_snapshot].is_a?(Hash)
             return blocked unless saved_stage? && original_packet?(packet: packet, request: request)
@@ -56,9 +60,31 @@ module Legion
             return blocked unless @graph
 
             @target = Legion::Extensions::Transformer::Helpers::StageGraph.destination(graph: @graph, task: @original, parent: @parent, dispatch: @dispatch)
-            return blocked unless @target
+            blocked unless @target
+          end
 
-            transition(expected: @original, values: { status: task_status(name: :dispatching) }, bound: true)
+          def bound?(**)
+            !@target.nil?
+          end
+
+          def legacy_input?(packet:, request:, **)
+            return true unless @dispatch.is_a?(Hash)
+
+            saved = @dispatch.key?(:message_type) ? @dispatch[:options] : @dispatch
+            return false unless saved.is_a?(Hash)
+            return true unless saved.key?(:transformation)
+            return false unless request[:name].nil? && request[:steps].nil?
+
+            expected = { task_id: @id, engine: nil, schema: nil, engine_options: {} }.merge(saved.slice(*INPUT))
+            expected.delete(:conditions) if @dispatch[:message_type] == 'subtask'
+            supplied = json_load(json_dump(packet.slice(*INPUT).merge(request.except(:name, :steps))))
+            # Subscription can fill absent IDs from the AMQP properties.
+            supplied = supplied.except(*(%i[message_id correlation_id] - expected.keys))
+            return false unless supplied.eql?(expected)
+            return false if @original[:function_args] && !json_load(@original[:function_args]).eql?(supplied[:args])
+
+            lineage = { depth: 0 }.merge(packet.slice(*LINEAGE))
+            @original.slice(*LINEAGE).compact.all? { |key, value| lineage[key].eql?(value) }
           end
 
           def candidate?(packet:, **)
@@ -70,10 +96,17 @@ module Legion
             lineage && %i[function_id runner_id function_args].all? { |field| packet.key?(field) }
           end
 
+          # Scheduler saves the root envelope flat before assigning its Task ID.
+          def flat_root?(**)
+            @dispatch.is_a?(Hash) && @dispatch[:transformation] && !@dispatch.key?(:message_type) &&
+              @original.values_at(:parent_id, :master_id, :relationship_id).all?(&:nil?)
+          end
+
           def managed?(candidate:, packet:, **)
             return true if @original[:bound_submission_key] || packet.keys.intersect?(COMMITMENTS)
             return true if self.class.bound_payload?(stored: @dispatch)
-            return false unless candidate
+            return false if !candidate || flat_root?
+
             return true unless @dispatch.is_a?(Hash) && %w[transform subtask].include?(@dispatch[:message_type])
 
             # Unbound Tasker children predate the prepared exchange and message identity.
@@ -199,12 +232,14 @@ module Legion
             now = Time.now
             [@original, @parent, @root].all? do |row|
               options = stored(row: row)[:options]
-              next false if row[:cancelled_at] || !options.is_a?(Hash)
+              !row[:cancelled_at] && options.is_a?(Hash) && deadlines_valid?(row: row, options: options, now: now)
+            end
+          end
 
-              [row[:deadline_at], options[:deadline_at]].compact.all? do |deadline|
-                deadline = Time.parse(deadline) if deadline.is_a?(String)
-                deadline.is_a?(Time) && deadline > now
-              end
+          def deadlines_valid?(row:, options:, now: Time.now, **)
+            [row[:deadline_at], options[:deadline_at]].compact.all? do |deadline|
+              deadline = Time.parse(deadline) if deadline.is_a?(String)
+              deadline.is_a?(Time) && deadline > now
             end
           rescue ArgumentError => e
             handle_exception(e, level: :warn, operation: :transform_deadline, task_id: @id)
@@ -229,13 +264,16 @@ module Legion
           end
 
           def settle(outcome:, **)
-            failed = transition(expected: @expected, values: { status: outcome.fetch(:status), results: json_dump(outcome) })
+            failed = transition(expected: @original, values: { status: outcome.fetch(:status), results: json_dump(outcome) })
             @expected = nil unless failed
             failed || outcome.merge(task_id: @id, durable: false)
           end
 
           def prepare(args:, definition_version:, **)
             return blocked(reason: :stage_storage_unavailable) unless storage_ready?
+
+            lost = transition(expected: @original, values: { status: task_status(name: :dispatching) }, bound: true)
+            return lost if lost
 
             saved = @dispatch[:options]
             options = saved.except(:type).merge(args: args, definition_version: definition_version, routing_key: saved[:runner_routing_key])
@@ -256,6 +294,41 @@ module Legion
             return blocked unless related_task(id: @root[:id]).eql?(@root) && eligible?
 
             transition(expected: @expected, values: { status: task_status(name: :queued) }, bound: true)
+          end
+
+          def prepare_legacy(task:, options:, message:, **)
+            @id = options[:task_id]
+            @original ||= self.class.snapshot(task: task)
+            saved = @dispatch || stored(row: @original) || {}
+            return blocked unless saved.is_a?(Hash)
+            return blocked unless deadlines_valid?(row: @original, options: options)
+            return blocked if @original[:function_id] && @original[:function_id] != options[:function_id]
+            return blocked if options[:function_id] && !legacy_destination?(message: message, options: options)
+
+            @message = message
+            exchange = message.exchange.declaration(name: message.publish_exchange_name, tenant_id: options[:tenant_id])
+            @identity = { message_id: message.message_id, correlation_id: message.correlation_id, exchange: exchange[:name], routing_key: message.routing_key }
+            @prepared = if saved.key?(:message_type) && saved[:options].is_a?(Hash)
+                          saved.merge(options: saved[:options].merge(options))
+                        else
+                          saved.merge(options)
+                        end
+            lost = transition(expected: @original, values: { status: task_status(name: :dispatching) })
+            return lost if lost
+
+            values = { status: task_status(name: :queued), function_args: json_dump(options[:args]), payload: json_dump(@prepared) }
+            transition(expected: @expected, values: values)
+          end
+
+          def legacy_destination?(message:, options:, **)
+            function = message.function
+            runner = function&.runner
+            extension = runner&.extension
+            return false unless [function, runner, extension].all? { |row| row && row[:active] && (!row[:tenant_id] || row[:tenant_id] == options[:tenant_id]) }
+            return false unless function[:remote_invocable] && function.id == options[:function_id]
+
+            target = { function: function[:name], runner_class: runner[:namespace], runner_id: runner.id, runner_routing_key: message.routing_key }
+            options.slice(*target.keys).all? { |key, value| value.to_s == target[key].to_s }
           end
 
           def sending!(**)

@@ -131,7 +131,7 @@ The actor uses `transform` to publish a task for the target runner. Its success 
 
 The worker needs connected, shared Data storage supporting the bound Task operations (SQLite or PostgreSQL in Data 1.11.29). The decoded delivery must match the saved stage, input, tenant, lineage, parent result, literal mapping and destination. Transformer checks the complete graph revision and registered route, including the saved Conditioner handoff when applicable. Missing storage or a mismatched delivery returns `task.blocked` without publication.
 
-1. `Task.update_bound` checks the graph and completed parent while claiming `transformer.queued` as `task.dispatching`. Only the winner renders. The mapping must produce one Hash. Validation and rendering failures settle conditionally without sending.
+1. Transformer verifies the original input and renders one Hash before claiming publication. Validation and rendering failures settle against the unchanged input without sending. Concurrent deliveries may render more than once, so use pure mappings. Only the winner of the `Task.update_bound` comparison can advance `transformer.queued` to `task.dispatching` against the saved graph and completed parent.
 2. `Task.update_matching` checks that exact claim and stores the mapped `function_args` and dynamic destination on the original Task. The original input, results, relationship, entry binding and graph revision remain in the payload.
 3. `Task.update_bound` rechecks the graph, parent and prepared Task before changing the status to `task.queued`. The winner publishes a native dynamic message to the registered exchange and route with the same Task, message and correlation IDs. Only the destination can report completion.
 
@@ -141,7 +141,7 @@ Confirmed unroutable or negatively acknowledged sends and known pre-send refusal
 
 ### Legacy and untracked delivery
 
-- Unbound single-output tasks retain the existing flat or nested payload shape. A tracked Hash needs its saved Task. A call without a Task ID may publish directly.
+- Unbound single-output tasks retain the existing flat or nested payload shape, including scheduled mappings. Transformer checks saved inputs and routing before handoff. A tracked Hash requires its Task and uses conditional writes, mandatory routing and publisher confirmation. Definite rejection can restore the original stage. Uncertain publication holds the prepared Task as `task.unknown` unless a receiver already advanced it. A call without a Task ID may publish directly.
 - With connected Data, fanout creates one ordinary Task model per child, including for legacy requests without a parent task ID, with distinct task and message identities, serialized child arguments, `parent_id` pointing to the transform task when present, and preserved master lineage. Each child is published directly. After all publications succeed, an existing parent becomes `task.multiplied`, denoting handoff rather than completion of child effects. Child IDs are created here because downstream actors default to `generate_task? false`.
 - Cancelled, terminal, or already-running tasks are not dispatched again, including legacy `running` and completed status names. Previously completed deliveries return successful duplicate outcomes without rewriting the task. Child depth and fanout limits are checked before creation.
 - Publication rejection raises. If a two-item fanout stops after publishing the first item, retrying the unfinished parent can publish the first item again, followed by the second. There is no exactly-once guarantee.

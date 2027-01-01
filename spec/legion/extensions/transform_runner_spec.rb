@@ -8,6 +8,8 @@ require 'legion/transport/exchanges/task'
 require 'transformer_stage'
 
 RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
+  include TransformerStage
+
   subject(:runner) do
     stub_const('Legion::Extensions::Transformer::Runners::TransformHarness', Class.new do
       include Legion::Settings::Helper
@@ -60,8 +62,6 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   end
 
   context 'with a bound relationship' do
-    include TransformerStage
-
     it 'claims two concurrent decoded deliveries once and publishes the mapped arguments under the original identity' do
       packet = managed_packet
       original = json_load(managed_child.payload)
@@ -77,7 +77,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
         write.call(**args)
       end
       engine = Legion::Extensions::Transformer::Engines::Registry.fetch(:jsonpath)
-      expect(engine).to receive(:render).once.and_call_original
+      expect(engine).to receive(:render).twice.and_call_original
       expect(receiver).to receive(:send_task).once.and_wrap_original do |send_task, **options|
         expect(managed_child.status).to eq('task.queued')
         expect(json_load(managed_child.function_args)).to eq(value: 2)
@@ -98,7 +98,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
                                           include(duplicate: true, task_id: 12, durable: false))
       expect(receiver.transform(**packet)).to include(duplicate: true, status: 'task.queued')
       expect(Legion::Data::Model::Task.count).to eq(3)
-      metadata = packet.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id)
+      metadata = original[:options].slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id)
       expect(received).to contain_exactly(include(metadata.merge(args: { value: 2 })))
       expect(published_headers.first).to include(metadata.except(:runner_id))
       expect(received.first).not_to have_key(:entry_binding)
@@ -218,6 +218,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     [{ mapping: {} }, { mapping: [{ value: 2 }] }, { engine: 'unavailable' }].each do |invalid|
       it "settles #{invalid.inspect} once without fanout or publication" do
         packet = managed_packet(**invalid)
+        expect(Legion::Data::Model::Task).not_to receive(:update_bound)
         status = invalid.key?(:engine) ? 'transformer.failed' : 'transformer.validation_failed'
         expect(runner.transform(**packet)).to include(success: false, status: status)
         expect(json_load(managed_child.results)).to include(success: false, status: status)
@@ -294,6 +295,19 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
       expect(runner.transform(**packet)).to include(duplicate: true)
       expect(received.size).to eq(1)
     end
+
+    it 'holds an interrupted queued handoff without a receiver claim' do
+      packet = managed_packet
+      bind_destination
+      allow(runner).to receive(:send_task).and_wrap_original do |publish, **options|
+        publish.call(**options)
+        raise IOError, 'confirmation lost'
+      end
+      expect { runner.transform(**packet) }.to raise_error(IOError)
+      expect(json_load(managed_child.payload)[:transformer_publication]).to include(status: 'interrupted', message_id: 12)
+      expect(runner.transform(**packet)).to include(status: 'task.unknown', duplicate: true)
+      expect(received).to contain_exactly(include(task_id: 12, args: { value: 2 }))
+    end
   end
 
   it 'delivers function-backed tasks to generated and explicit routes on the registered extension exchange' do
@@ -347,6 +361,10 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
                        payload: json_dump(canonical), function_args: json_dump(receipt))
     @queue.bind('lex.proof', routing_key: options[:runner_routing_key])
 
+    expect(runner.transform(task_id: task[:id], **options, args: {})).to include(reason: :stage_identity_mismatch)
+    expect(runner.transform(task_id: task[:id], **options, transformation: '{}')).to include(reason: :stage_identity_mismatch)
+    expect(runner.transform(task_id: task[:id], **options, runner_routing_key: 'other')).to include(reason: :stage_identity_mismatch)
+    expect(received).to be_empty
     expect(runner.transform(task_id: task[:id], **options)).to include(success: true, args: receipt)
     stored = Legion::Data::Model::Task[task[:id]]
     expect(json_load(stored.payload)).to eq(canonical.merge(options: options.merge(task_id: task[:id],
@@ -355,6 +373,28 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(json_load(stored.function_args)).to eq(json_load(Legion::Data::Model::Task[parent[:id]].results))
     expect(received).to contain_exactly(include(options.slice(:function_id, :function, :parent_id, :master_id, :chain_id, :relationship_id, :tenant_id)
                                                      .merge(task_id: task[:id], args: receipt)))
+  end
+
+  it 'accepts the retained flat schedule envelope and retries only a definite refusal' do
+    extension = Legion::Data::Model::Extension.create(name: 'proof', namespace: 'Proof', exchange: 'lex.proof')
+    worker = Legion::Data::Model::Runner.create(extension_id: extension.id, name: 'business', namespace: 'Proof::Business',
+                                                queue: 'business', routing_key: 'lex.proof.runners.business')
+    action = Legion::Data::Model::Function.create(runner_id: worker.id, name: 'deliver')
+    options = { function_id: action.id, function: 'deliver', runner_class: worker.namespace, args: { batch: 1 },
+                runner_routing_key: 'lex.proof.runners.business.deliver', routing_key: 'task.subtask.transform',
+                transformation: '{"value":2}', schedule_id: 8, occurrence_id: 3 }
+    task = task_create(function_id: action.id, payload: json_dump(options), function_args: json_dump(options[:args]))
+    packet = decoded_transform(**options, task_id: task[:id])
+    expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PublishRejected)
+    expect(Legion::Data::Model::Task[task[:id]].values).to eq(task)
+    @queue.bind('lex.proof', routing_key: options[:runner_routing_key])
+    expect(runner.transform(**packet, tenant_id: 'other')).to include(reason: :stage_identity_mismatch)
+    worker.update(routing_key: 'lex.proof.changed')
+    expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+    worker.update(routing_key: 'lex.proof.runners.business')
+    expect(runner.transform(**packet)).to include(success: true, args: { value: 2 })
+    expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.queued')
+    expect(received).to contain_exactly(include(task_id: task[:id], args: { value: 2 }, schedule_id: 8, occurrence_id: 3))
   end
 
   it 'preserves the native Task template binding only for enabled ERB operations' do
@@ -544,7 +584,9 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     task = task_create
     @channel.close
     Legion::Transport::Local.reset!
-    expect { runner.transform(transformation: '{}', task_id: task[:id], **target) }.to raise_error(Legion::Transport::PublishRejected)
-    expect(Legion::Data::Model::Task[task[:id]][:status]).to eq('task.queued')
+    expect { runner.transform(transformation: '{}', task_id: task[:id], **target) }.to raise_error(Legion::Transport::PublishRejected) do |error|
+      expect(error.result[:status]).to eq(:unroutable)
+    end
+    expect(Legion::Data::Model::Task[task[:id]].values).to eq(task)
   end
 end
