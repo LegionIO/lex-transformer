@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.6] - 2026-12-31
+
+### Fixed
+- Claim a managed mapping on the original Task before rendering. Verify the saved graph, relationship, parent input, tenant, lineage and registered route. Store the mapped arguments and dynamic destination under the winning snapshot and recheck the graph before publication.
+- Preserve Task and message identity on handoff. A definite rejection allows retry. An uncertain send retains evidence on the original Task without replaying or overwriting a receiver claim. [Issue #14](https://github.com/LegionIO/lex-transformer/issues/14) tracks recovery after interruption and lost confirmation.
+
+### Upgrade notes
+- Require `legion-data >= 1.11.29`. Remove the Conditioner dependency and inline evaluation. `Client#transform(name:, payload:)` still supports unconditional definitions. Any non-null `conditions` value now fails with `reason: :condition_requires_relationship` before rendering. Move the predicate and literal mapping to a Tasker relationship.
+- Managed mappings require one Hash. Legacy Array fanout can repeat items after interruption. Activate managed routes only after Tasker, Conditioner and Host receiver claims have been deployed and verified together.
+
 ## [0.4.5] - 2026-12-31
 
 ### Fixed

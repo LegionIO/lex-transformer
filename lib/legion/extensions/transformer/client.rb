@@ -4,7 +4,6 @@ require 'digest'
 require 'legion/json'
 require 'legion/logging'
 require 'legion/transport/task/protocol'
-require 'legion/extensions/conditioner/configuration_error'
 require 'legion/extensions/transformer'
 
 module Legion
@@ -56,8 +55,7 @@ module Legion
                                                                 schema: schema, engine_options: engine_options }))
           log.debug "[transformer] render succeeded engine=#{selected.name} output=#{rendered.class}"
           { success: true, result: rendered, definition_version: revision }
-        rescue Legion::Extensions::Transformer::InvalidTransformation, Legion::Extensions::Conditioner::ConfigurationError,
-               Legion::JSON::ParseError, LoadError => e
+        rescue Legion::Extensions::Transformer::InvalidTransformation, Legion::JSON::ParseError, LoadError => e
           handle_exception(e, level: :error, handled: true, operation: 'transformer.client.transform')
           error = e.is_a?(Legion::Extensions::Transformer::InvalidTransformation) ? 'ArgumentError' : e.class.name
           { success: false, status: task_status(name: :transformer_failed), error: error, message: e.message }
@@ -71,6 +69,7 @@ module Legion
           revisions = []
           steps.each do |step|
             raise Legion::Extensions::Transformer::InvalidTransformation, 'each transform step must be a Hash' unless step.is_a?(Hash)
+            return condition_refusal unless step.values_at(:conditions, 'conditions').all?(&:nil?)
 
             outcome = transform(payload: context, **step.transform_keys(&:to_sym))
             return outcome unless outcome[:success]
@@ -106,14 +105,8 @@ module Legion
                      message: "transformer definition not found: #{name}" }
           end
 
-          unless definition[:conditions].nil?
-            require 'legion/extensions/conditioner/client'
-            condition = Legion::Extensions::Conditioner::Client.new.evaluate(conditions: definition[:conditions], values: payload)
-            unless condition[:valid] == true
-              log.info '[transformer] named condition skipped'
-              return { success: false, status: task_status(name: :skipped), reason: 'conditions_not_met', explanation: condition[:explanation] }
-            end
-          end
+          return condition_refusal unless definition[:conditions].nil?
+
           engine_options = Legion::Extensions::Transformer::Definitions.merge_options(definition, **engine_options)
           outcome = transform(payload: payload, transformation: definition[:transformation], engine: engine || definition[:engine],
                               schema: schema || definition[:schema], engine_options: engine_options, steps: definition[:steps])
@@ -121,6 +114,11 @@ module Legion
 
           revision = Digest::SHA256.hexdigest(json_dump({ definition: definition, effective_revision: outcome[:definition_version] }))
           outcome.merge(definition_version: revision)
+        end
+
+        def condition_refusal(**)
+          log.warn '[transformer] conditions require a relationship'
+          { success: false, status: task_status(name: :transformer_failed), reason: :condition_requires_relationship }
         end
 
         def parse_rendered(value:, **)

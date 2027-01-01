@@ -5,6 +5,7 @@ require 'amq/protocol'
 require 'tmpdir'
 require 'legion/extensions/transformer/runners/transform'
 require 'legion/transport/exchanges/task'
+require 'transformer_stage'
 
 RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   subject(:runner) do
@@ -56,6 +57,243 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
 
   def task_create(**values)
     Legion::Data::Model::Task.create({ status: 'transformer.queued' }.merge(values)).values
+  end
+
+  context 'with a bound relationship' do
+    include TransformerStage
+
+    it 'claims two concurrent decoded deliveries once and publishes the mapped arguments under the original identity' do
+      packet = managed_packet
+      original = json_load(managed_child.payload)
+      bind_destination
+      receiver = runner
+      ready = Queue.new
+      start = Queue.new
+      allow(Legion::Data::Model::Task).to receive(:update_bound).and_wrap_original do |write, **args|
+        if args[:expected_task][:status] == 'transformer.queued'
+          ready << true
+          raise 'claim rendezvous timed out' unless start.pop(timeout: 10)
+        end
+        write.call(**args)
+      end
+      engine = Legion::Extensions::Transformer::Engines::Registry.fetch(:jsonpath)
+      expect(engine).to receive(:render).once.and_call_original
+      expect(receiver).to receive(:send_task).once.and_wrap_original do |send_task, **options|
+        expect(managed_child.status).to eq('task.queued')
+        expect(json_load(managed_child.function_args)).to eq(value: 2)
+        send_task.call(**options)
+      end
+      workers = Array.new(2) do
+        Thread.new do
+          Legion::Settings.with_overlay(transport: { messages: { encrypt: false } }) { receiver.transform(**packet) }
+        end
+      end
+      begin
+        2.times { expect(ready.pop(timeout: 10)).to be(true) }
+      ensure
+        2.times { start << true }
+        outcomes = workers.map(&:value)
+      end
+      expect(outcomes).to contain_exactly(include(success: true, args: { value: 2 }, result: { value: 2 }, task_id: 12, durable: false),
+                                          include(duplicate: true, task_id: 12, durable: false))
+      expect(receiver.transform(**packet)).to include(duplicate: true, status: 'task.queued')
+      expect(Legion::Data::Model::Task.count).to eq(3)
+      metadata = packet.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id)
+      expect(received).to contain_exactly(include(metadata.merge(args: { value: 2 })))
+      expect(published_headers.first).to include(metadata.except(:runner_id))
+      expect(received.first).not_to have_key(:entry_binding)
+      expect(managed_child.status).to eq('task.queued')
+      saved = json_load(managed_child.payload)
+      expect(saved).to include(original.except(:options, :message_type))
+      expect(saved[:message_type]).to eq('dynamic')
+      expect(saved[:options]).to eq(original[:options].except(:type).merge(args: { value: 2 }, exchange: 'lex.example',
+                                                                           routing_key: packet[:runner_routing_key],
+                                                                           definition_version: received.first[:definition_version]))
+    end
+
+    it 'requires the saved passing stage for a conditional edge and keeps mapped identity fields inside args' do
+      mapped = { value: 2, task_id: 9, tenant_id: 'other', function: 'other', routing_key: 'other' }
+      packet = managed_packet(mapping: mapped, condition: '{"all":[{"fact":"results.outcome","operator":"equal","value":"accepted"}]}')
+      bind_destination
+      original = json_load(managed_child.payload)
+      managed_child.update(payload: json_dump(original.except(:conditioner_publication)))
+      expect(runner.transform(**packet, passed: true)).to include(success: false, reason: :stage_identity_mismatch)
+      expect(received).to be_empty
+      managed_child.update(payload: json_dump(original))
+      expect(runner.transform(**packet)).to include(success: true, args: mapped)
+      expect(received).to contain_exactly(include(task_id: 12, tenant_id: 'tenant-1', function: 'run', args: mapped))
+      expect(json_load(managed_child.payload)[:conditioner_publication]).to eq(original[:conditioner_publication])
+    end
+
+    it 'refuses input, tenant, lineage, route, rule, parent or graph drift before rendering' do
+      packet = managed_packet
+      original = managed_child.values
+      expect(Legion::Extensions::Transformer::Client).not_to receive(:new)
+      [{ args: { bad: true } }, { results: {} }, { function_args: {} }, { message_id: 15 }, { correlation_id: 'other' },
+       { tenant_id: 'other' }, { parent_id: 10 }, { runner_routing_key: 'other' }, { routing_key: 'other' }, { schema: {} },
+       { engine: 'static' }, { transformation: '{}' }, { name: 'other' }, { steps: [] }, { engine_options: {} }].each do |change|
+        expect(runner.transform(**packet, **change)).to include(success: false, reason: :stage_identity_mismatch)
+      end
+      parent = Legion::Data::Model::Task[11]
+      results = parent.results
+      parent.update(results: '{}')
+      expect(runner.transform(**packet)).to include(success: false, reason: :stage_identity_mismatch)
+      parent.update(results: results)
+      Legion::Data::Model::Relationship[5].update(delay: 1, allow_new_chains: true)
+      expect(runner.transform(**packet)).to include(success: false, reason: :stage_identity_mismatch)
+      expect(managed_child.values).to eq(original)
+      expect(received).to be_empty
+    end
+
+    it 'checks the entire graph again after storing the mapped payload and restores on a lost guard' do
+      packet = managed_packet
+      original = managed_child.values
+      allow(Legion::Data::Model::Task).to receive(:update_bound).and_wrap_original do |write, **args|
+        if args[:values][:status] == 'task.queued'
+          expect(json_load(managed_child.function_args)).to eq(value: 2)
+          Legion::Data::Model::Relationship[6].update(active: true)
+        end
+        write.call(**args)
+      end
+      expect(runner.transform(**packet)).to include(success: false, reason: :stage_identity_mismatch)
+      expect(managed_child.values).to eq(original)
+      expect(received).to be_empty
+    end
+
+    it 'does not adopt an intervening cancellation as a new preparation snapshot' do
+      packet = managed_packet
+      allow(Legion::Data::Model::Task).to receive(:update_matching).and_wrap_original do |write, **args|
+        managed_child.update(status: 'task.cancelled', cancelled_at: Time.now)
+        write.call(**args)
+      end
+      expect(runner.transform(**packet)).to include(success: false)
+      expect(managed_child.status).to eq('task.cancelled')
+      expect(json_load(managed_child.function_args)).to eq(packet[:args])
+      expect(received).to be_empty
+    end
+
+    it 'does not overwrite a newer outcome when a slow engine fails' do
+      packet = managed_packet
+      allow(Legion::Extensions::Transformer::Engines::Registry.fetch(:jsonpath)).to receive(:render) do
+        managed_child.update(status: 'task.completed', results: '{"saved":true}')
+        { success: false, error: 'late failure' }
+      end
+      expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.completed')
+      expect(json_load(managed_child.results)).to eq(saved: true)
+      expect(received).to be_empty
+    end
+
+    it 'blocks a missing or disconnected Task without falling back to the explicit route' do
+      packet = managed_packet
+      expect(Legion::Extensions::Transformer::Client).not_to receive(:new)
+      Legion::Settings.with_overlay(data: { connected: false }) do
+        expect(runner.transform(**packet)).to include(status: 'task.blocked', reason: :stage_storage_unavailable)
+        expect(runner.send_task(**packet)).to include(status: 'task.blocked', reason: :stage_storage_unavailable)
+      end
+      expect(runner.transform(**packet, task_id: 99)).to include(status: 'task.blocked', reason: :stage_storage_unavailable)
+      expect(runner.transform(**packet.except(:task_id))).to include(status: 'task.blocked')
+      expect(received).to be_empty
+    end
+
+    it 'does not let direct helpers bypass a managed claim or mistake a stripped binding for legacy work' do
+      packet = managed_packet
+      bind_destination
+      expect(runner.dispatch_transformed(packet)).to include(status: 'task.blocked')
+      expect(runner.send_task(**packet)).to include(status: 'task.blocked')
+      expect(runner.dispatch_multiplied(packet.merge(args: [{ value: 2 }]))).to include(status: 'task.blocked')
+      stripped = json_load(managed_child.payload).slice(:message_type, :options)
+      managed_child.update(payload: json_dump(stripped), bound_submission_key: nil)
+      expect(runner.transform(**packet)).to include(status: 'task.blocked')
+      expect(managed_child.status).to eq('transformer.queued')
+      expect(Legion::Data::Model::Task.count).to eq(3)
+      expect(received).to be_empty
+    end
+
+    it 'checks the saved deadline before rendering' do
+      packet = managed_packet(deadline: '2001-01-01T00:00:00Z')
+      expect(runner.transform(**packet)).to include(success: false, status: 'task.blocked')
+      expect(received).to be_empty
+    end
+
+    [{ mapping: {} }, { mapping: [{ value: 2 }] }, { engine: 'unavailable' }].each do |invalid|
+      it "settles #{invalid.inspect} once without fanout or publication" do
+        packet = managed_packet(**invalid)
+        status = invalid.key?(:engine) ? 'transformer.failed' : 'transformer.validation_failed'
+        expect(runner.transform(**packet)).to include(success: false, status: status)
+        expect(json_load(managed_child.results)).to include(success: false, status: status)
+        expect(runner.transform(**packet)).to include(duplicate: true, status: status)
+        expect(Legion::Data::Model::Task.count).to eq(3)
+        expect(received).to be_empty
+      end
+    end
+
+    it 'restores exactly the original input after a definite unroutable result and allows native retry' do
+      packet = managed_packet
+      original = managed_child.values
+      expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PublishRejected) { |error| expect(error.result[:status]).to eq(:unroutable) }
+      expect(managed_child.values).to eq(original)
+      bind_destination
+      expect(runner.transform(**packet, routing_key: 'task.transform')).to include(success: true)
+      expect(received).to contain_exactly(include(task_id: 12, message_id: 12, args: { value: 2 }))
+    end
+
+    it 'allows retry after a native preparation error without adopting later parent changes' do
+      packet = managed_packet
+      original = managed_child.values
+      bind_destination
+      Legion::Settings.with_overlay(transport: { max_payload_bytes: 1 }) do
+        expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PayloadTooLarge)
+      end
+      expect(managed_child.values).to eq(original)
+      Legion::Data::Model::Task[11].update(cancelled_at: Time.now)
+      expect(runner.transform(**packet)).to include(status: 'task.blocked')
+      expect(received).to be_empty
+    end
+
+    it 'does not confirm or retry based on another message’s receipt' do
+      packet = managed_packet
+      bind_destination
+      allow(runner).to receive(:send_task).and_wrap_original do |publish, **options|
+        publish.call(**options).merge(message_id: 99)
+      end
+      expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PublishRejected)
+      expect(json_load(managed_child.payload)[:transformer_publication]).to include(message_id: 12, status: 'identity_mismatch', accepted: nil)
+      expect(runner.transform(**packet)).to include(status: 'task.unknown', duplicate: true)
+      expect(received.size).to eq(1)
+    end
+
+    it 'retains unknown confirmation evidence for the original packet after local acceptance and never resends it' do
+      packet = managed_packet
+      bind_destination
+      allow(Legion::Transport::Publisher).to receive(:publish).and_wrap_original do |publish, **options|
+        expect(options).to include(publisher_confirm: true, mandatory: true)
+        publish.call(**options).merge(accepted: false, status: :confirm_timeout)
+      end
+      expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PublishRejected)
+      expect(managed_child.status).to eq('task.unknown')
+      saved = json_load(managed_child.payload)
+      expect(saved[:transformer_publication]).to include(status: 'confirm_timeout', accepted: nil, message_id: 12, correlation_id: 'correlation-1',
+                                                         routing_key: packet[:runner_routing_key], exchange: 'lex.example')
+      expect(saved[:options][:args]).to eq(value: 2)
+      expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.unknown')
+      expect(received).to contain_exactly(include(task_id: 12, message_id: 12))
+    end
+
+    it 'preserves a receiver claim if confirmation is lost after pickup' do
+      packet = managed_packet
+      bind_destination
+      allow(runner).to receive(:send_task).and_wrap_original do |publish, **options|
+        publish.call(**options)
+        saved = json_load(managed_child.payload)
+        managed_child.update(status: 'task.running', payload: json_dump(saved.merge(execution: { attempt_id: 'first' })))
+        raise IOError, 'confirmation lost'
+      end
+      expect { runner.transform(**packet) }.to raise_error(IOError)
+      expect(managed_child.status).to eq('task.running')
+      expect(json_load(managed_child.payload)[:execution]).to eq(attempt_id: 'first')
+      expect(runner.transform(**packet)).to include(duplicate: true)
+      expect(received.size).to eq(1)
+    end
   end
 
   it 'delivers function-backed tasks to generated and explicit routes on the registered extension exchange' do
@@ -160,6 +398,27 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     second = runner.transform(transformation: '[{"id":3}]', task_id: parent[:id], **target)
     expect(second).to include(success: true, duplicate: true, status: 'task.multiplied')
     expect(received.size).to eq(2)
+  end
+
+  it 'exposes the partial replay limitation of an interrupted legacy Array' do
+    parent = task_create
+    input = target.merge(task_id: parent[:id], transformation: '[{"id":1},{"id":2}]')
+    allow(runner).to receive(:send_task).and_wrap_original do |send_task, **options|
+      send_task.call(**options)
+      raise IOError, 'interrupted after first child'
+    end
+    expect { runner.transform(**input) }.to raise_error(IOError)
+    children = Legion::Data::Model::Task.where(parent_id: parent[:id]).order(:id)
+    expect(children.count).to eq(1)
+    first = children.first.values
+    expect(received).to contain_exactly(include(task_id: first[:id], args: { id: 1 }))
+    expect(Legion::Data::Model::Task[parent[:id]].status).to eq('transformer.queued')
+
+    allow(runner).to receive(:send_task).and_call_original
+    expect(runner.transform(**input)).to include(success: true)
+    expect(children.count).to eq(3)
+    expect(children.first.values).to eq(first)
+    expect(received.map { |message| message[:args] }).to eq([{ id: 1 }, { id: 1 }, { id: 2 }])
   end
 
   it 'tracks every connected legacy scheduled fanout item without requiring a parent task' do

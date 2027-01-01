@@ -5,6 +5,7 @@ require 'legion/data'
 require 'legion/transport'
 require 'legion/transport/messages/task'
 require 'legion/extensions/transformer/transport/messages/message'
+require 'legion/extensions/transformer/helpers/stage'
 
 module Legion
   module Extensions
@@ -23,28 +24,63 @@ module Legion
 
           def dispatch_transformed(payload, **)
             return dispatch_multiplied(payload) if payload[:args].is_a?(Array)
+            return unavailable_task(task_id: payload[:task_id]) if payload[:task_id] && !Legion::Data.connected?
 
             transformer_check_dispatch!(envelope: payload)
             raise ArgumentError, 'transform task arguments must be a Hash' unless payload[:args].is_a?(Hash)
 
-            task = transform_task(task_id: payload[:task_id])
-            stopped = transformer_stopped(task: task) if task
-            return stopped if stopped
-
-            log.debug "[transformer] preparing handoff task_id=#{payload[:task_id]} function_id=#{payload[:function_id]}"
             options = payload.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id, :args)
+            dispatch_hash(options: options, **)
+          end
+
+          def dispatch_hash(options:, stage: nil, task: nil, **)
+            if stage&.claimed?
+              stopped = stage.prepare(args: options[:args], definition_version: options[:definition_version])
+              return stopped if stopped
+
+              stage.sending!
+              return stage.confirm(receipt: send_task(**options, stage: stage))
+            end
+
+            task ||= transform_task(task_id: options[:task_id])
+            return unavailable_task(task_id: options[:task_id]) if options[:task_id] && !task
+
             if task
-              stored = task[:payload]
-              stored = json_load(stored) if stored.is_a?(String)
-              stored = {} unless stored.is_a?(Hash)
-              stored = if stored.key?(:message_type) && stored[:options].is_a?(Hash)
-                         stored.merge(options: stored[:options].merge(options))
-                       else
-                         stored.merge(options)
-                       end
-              task.update(status: task_status(name: :queued), function_args: json_dump(options[:args]), payload: json_dump(stored))
+              stopped = transformer_stopped(task: task) || save_legacy_handoff(task: task, options: options)
+              return stopped if stopped
             end
             send_task(**options)
+          rescue Legion::Transport::PublishRejected, Legion::Transport::EncryptionNotReady, Legion::Transport::PayloadTooLarge,
+                 Legion::Transport::TenantQuota::QuotaExceededError, Legion::Transport::Settings::ConfigurationError => e
+            stage.rejected(error: e) if stage&.claimed?
+            raise
+          end
+
+          def save_legacy_handoff(task:, options:, **)
+            log.debug "[transformer] preparing handoff task_id=#{options[:task_id]} function_id=#{options[:function_id]}"
+            stored = task[:payload]
+            stored = json_load(stored) if stored.is_a?(String)
+            stored = {} unless stored.is_a?(Hash)
+            return unavailable_task(task_id: task[:id], reason: :stage_identity_mismatch) if bound_task?(task: task, stored: stored)
+
+            stored = if stored.key?(:message_type) && stored[:options].is_a?(Hash)
+                       stored.merge(options: stored[:options].merge(options))
+                     else
+                       stored.merge(options)
+                     end
+            values = { status: task_status(name: :queued), function_args: json_dump(options[:args]), payload: json_dump(stored) }
+            update_transform_task(task: task, values: values)
+          end
+
+          def bound_task?(task:, stored: nil, **)
+            return true if task[:bound_submission_key]
+
+            stored ||= json_load(task[:payload]) if task[:payload]
+            Legion::Extensions::Transformer::Helpers::Stage.bound_payload?(stored: stored)
+          end
+
+          def unavailable_task(task_id:, reason: :stage_storage_unavailable, **)
+            { success: false, status: task_status(name: :blocked), task_id: task_id, reason: reason, durable: false }
           end
 
           def dispatch_multiplied(payload, **)
@@ -61,7 +97,7 @@ module Legion
             raise ArgumentError, "transform output exceeds max_fanout #{max_fanout}" if items.length > max_fanout
 
             task = transform_task(task_id: payload[:task_id])
-            stopped = transformer_stopped(task: task) if task
+            stopped = fanout_stopped(task: task, task_id: payload[:task_id])
             return stopped if stopped
 
             metadata = payload.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id).except(:task_id, :message_id)
@@ -82,8 +118,22 @@ module Legion
             log.info "[transformer] fanout handed off parent_id=#{payload[:task_id]} children=#{items.size}"
           end
 
+          def fanout_stopped(task:, task_id:, **)
+            raise ArgumentError, 'transform task does not exist' if task_id && Legion::Data.connected? && !task
+            return unless task
+            return unavailable_task(task_id: task_id, reason: :stage_identity_mismatch) if bound_task?(task: task)
+
+            transformer_stopped(task: task)
+          end
+
           def send_task(**opts)
             log.info "[transformer] publishing task_id=#{opts[:task_id]} function_id=#{opts[:function_id]}"
+            return opts[:stage].publish(task_id: opts[:task_id]) if opts[:stage].is_a?(Legion::Extensions::Transformer::Helpers::Stage)
+
+            task = transform_task(task_id: opts[:task_id])
+            return unavailable_task(task_id: opts[:task_id]) if opts[:task_id] && !task
+            return unavailable_task(task_id: opts[:task_id], reason: :stage_identity_mismatch) if task && bound_task?(task: task)
+
             options = opts.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id, :args)
             # Match the body on the wire. AMQP tables cannot encode Ruby schema classes.
             schema_fields = options.slice(:schema, :engine_options).compact.reject { |_, value| value == {} }
@@ -96,8 +146,11 @@ module Legion
             Legion::Transport::Messages::Task.new(**options, routing_key: route, exchange: exchange).publish!
           end
 
-          def validate_task_output(outcome:, **)
+          def validate_task_output(outcome:, bound: false, **)
             return outcome unless outcome[:success]
+            if bound && outcome[:result].is_a?(Array)
+              return { success: false, status: task_status(name: :transformer_validation_failed), errors: ['a bound mapping requires one object'] }
+            end
             return outcome if outcome[:result].is_a?(Hash) || outcome[:result].is_a?(Array)
 
             log.warn '[transformer] task rejected because rendered arguments must be a Hash or an Array of Hashes'
@@ -107,19 +160,33 @@ module Legion
           def transform_task(task_id:, **)
             return unless Legion::Data.connected? && task_id
 
-            Legion::Data::Model::Task[task_id] || raise(ArgumentError, "task #{task_id} does not exist")
+            task_id = Integer(task_id, 10) if task_id.is_a?(String) && task_id.match?(/\A\d+\z/)
+            return unless task_id.is_a?(Integer) && task_id.positive?
+
+            Legion::Data::Model::Task.where(id: task_id).first
+          end
+
+          def update_transform_task(task:, values:, **)
+            expected = Legion::Extensions::Transformer::Helpers::Stage.snapshot(task: task)
+            change = Legion::Data::Model::Task.update_matching(expected_task: expected, values: values)
+            return if change[:success] && change[:changed]
+
+            unavailable_task(task_id: task[:id], reason: change[:reason] == :unavailable ? :stage_storage_unavailable : :stage_identity_mismatch)
           end
 
           def transformer_stopped(task:, **)
             status = task[:status]
             log.debug "[transformer] checking saved stage task_id=#{task[:id]} status=#{status}"
-            if task[:cancelled_at] && !task_terminal_status?(status: status)
+            eligible = status == task_status(name: :transformer_queued) || (status == task_status(name: :conditioner_queued) && !task[:bound_submission_key])
+            return if eligible && !task[:cancelled_at]
+
+            if eligible
               status = task_status(name: :cancelled)
-              task.update(status: status)
+              stopped = update_transform_task(task: task, values: { status: status })
+              return stopped if stopped
+
               log.info "[transformer] task cancelled task_id=#{task[:id]}"
             end
-            return unless task_terminal_status?(status: status) || status == task_status(name: :running) || status == 'running'
-
             successful_statuses = [task_status(name: :completed), task_status(name: :multiplied), 'completed', 'complete', 'multiplied']
             { success: successful_statuses.include?(status),
               status: status, task_id: task[:id], duplicate: true, durable: false }

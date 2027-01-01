@@ -110,51 +110,32 @@ RSpec.describe Legion::Extensions::Transformer::Client do
     expect(result[:errors].first).to include('item 1')
   end
 
-  context 'with helper-backed named definitions and the real Conditioner client' do
-    let(:condition) { { all: [{ fact: 'allowed', operator: 'equal', value: true }] } }
-    let(:definition) { { transformation: '{"accepted":true}', conditions: condition } }
+  context 'with named definitions' do
+    let(:definition) { { transformation: '{"accepted":true}', conditions: { all: [{ fact: 'allowed', operator: 'is_true' }] } } }
 
     around do |example|
       Legion::Settings.with_overlay(extensions: { transformer: { definitions: { gated: definition } } }) { example.run }
     end
 
-    it 'executes when the real condition returns valid true' do
-      expect(client.transform(name: 'gated', payload: { allowed: true })).to include(success: true, result: { accepted: true })
-    end
-
-    it 'does not render when the condition returns valid false' do
-      definition[:transformation] = '{"value":"<%= raise "executed" %>"}'
-      expect(client.transform(name: 'gated', payload: { allowed: false })).to include(success: false, status: 'task.skipped')
-    end
-
-    it 'preserves the legacy all verdict for missing and null facts' do
-      condition[:all].first.replace(fact: 'allowed', operator: 'is_true')
-      [{}, { allowed: nil }].each do |payload|
-        expect(client.transform(name: 'gated', payload: payload)).to include(success: true, result: { accepted: true })
+    it 'refuses every non-null condition before resolving the engine, even with an asserted pass' do
+      expect(Legion::Extensions::Transformer::Engines::Registry).not_to receive(:detect)
+      [definition[:conditions], false, {}, 'malformed'].each do |condition|
+        Legion::Settings.with_overlay(extensions: { transformer: { definitions: { gated: { conditions: condition } } } }) do
+          expect(client.transform(name: 'gated', payload: { allowed: true }, passed: true))
+            .to include(success: false, status: 'transformer.failed', reason: :condition_requires_relationship)
+        end
       end
     end
 
-    it 'uses the native verdict once even when its raw explanation disagrees' do
-      condition.replace(any: [{ fact: 'allowed', operator: 'is_true' }])
-      native = Legion::Extensions::Conditioner::Client.new
-      expect(Legion::Extensions::Conditioner::Client).to receive(:new).once.and_return(native)
-      expect(native).to receive(:evaluate).with(conditions: condition, values: { allowed: 0 }).once.and_wrap_original do |evaluate, **input|
-        tuple = evaluate.call(**input)
-        expect(tuple).to include(valid: false, explanation: include(valid: true, rules: [include(actual: 0, result: 0)]))
-        tuple
+    it 'preserves explicit template precedence over a name' do
+      expect(client.transform(name: :gated, transformation: '{"literal":true}', payload: {})).to include(success: true, result: { literal: true })
+    end
+
+    it 'uses caller overrides with an unconditional named mapping' do
+      config = { definitions: { select: { engine: 'static', transformation: '$.item' } } }
+      Legion::Settings.with_overlay(extensions: { transformer: config }) do
+        expect(client.transform(name: 'select', engine: :jsonpath, payload: { item: { value: 2 } })).to include(success: true, result: { value: 2 })
       end
-      expect(client.transform(name: 'gated', payload: { allowed: 0 })).to include(success: false, status: 'task.skipped')
-    end
-
-    it 'never fails open for a malformed condition' do
-      condition[:all].first[:operator] = 'unsupported_operator'
-      result = client.transform(name: 'gated', payload: { allowed: true })
-      expect(result).to include(success: false, error: 'Legion::Extensions::Conditioner::ConfigurationError')
-    end
-
-    it 'fails clearly when the Conditioner dependency cannot load' do
-      allow(client).to receive(:require).with('legion/extensions/conditioner/client').and_raise(LoadError, 'missing conditioner')
-      expect(client.transform(name: 'gated', payload: { allowed: true })).to include(success: false, error: 'LoadError')
     end
 
     it 'does not reinterpret a missing definition as a direct transformation' do

@@ -9,16 +9,12 @@ on:
 jobs:
   ci:
     uses: LegionIO/.github/.github/workflows/ci.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
-    with:
-      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"826964d73fad4b25b7e3f3f7efe94bba53094f67"}}' || '{}' }}
 
   excluded-files:
     uses: LegionIO/.github/.github/workflows/excluded-files.yml@main
 
   security:
     uses: LegionIO/.github/.github/workflows/security-scan.yml@e0fc7364b73f446d4cb9bdc162a66ed34bf0daa7
-    with:
-      companion-gems: ${{ github.event_name == 'pull_request' && '{"lex-conditioner":{"repository":"LegionIO/lex-conditioner","ref":"826964d73fad4b25b7e3f3f7efe94bba53094f67"}}' || '{}' }}
 
   version-changelog:
     uses: LegionIO/.github/.github/workflows/version-changelog.yml@main

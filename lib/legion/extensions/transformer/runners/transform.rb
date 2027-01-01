@@ -24,33 +24,40 @@ module Legion
             stopped = transformer_stopped(task: task) if task
             return stopped if stopped
 
+            request = { transformation: transformation, engine: engine, schema: schema, engine_options: engine_options, name: name, steps: steps }
+            stage = Legion::Extensions::Transformer::Helpers::Stage.new
+            refused = stage.admit(task: task, packet: payload, request: request)
+            return refused if refused
+
+            if stage.claimed?
+              payload = stage.input
+              request = stage.request
+              transformer_check_dispatch!(envelope: payload)
+            end
             context = payload[:args].is_a?(Hash) ? payload[:args].merge(payload) : payload
-            outcome = Legion::Extensions::Transformer::Client.new.transform(
-              payload: context, transformation: transformation, engine: engine, schema: schema, engine_options: engine_options, name: name, steps: steps
-            )
-            outcome = validate_task_output(outcome: outcome)
+            outcome = Legion::Extensions::Transformer::Client.new.transform(payload: context, **request)
+            outcome = validate_task_output(outcome: outcome, bound: stage.claimed?)
             unless outcome[:success]
-              stopped = transformer_stopped(task: task.refresh) if task
+              log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
+              return stage.settle(outcome: outcome) if stage.claimed?
+
+              stopped = update_transform_task(task: task, values: { status: outcome.fetch(:status), results: json_dump(outcome) }) if task
               return stopped if stopped
 
-              if outcome[:status] == task_status(name: :skipped)
-                log.info "[transformer] stage skipped task_id=#{payload[:task_id]}"
-              else
-                log.warn "[transformer] stage refused task_id=#{payload[:task_id]} status=#{outcome[:status]}"
-              end
-              task&.update(status: outcome.fetch(:status), results: json_dump(outcome))
               return outcome.merge(task_id: payload[:task_id], durable: false)
             end
 
             envelope = payload.merge(args: outcome.fetch(:result), definition_version: outcome.fetch(:definition_version),
                                      engine: engine, schema: schema, engine_options: engine_options)
-            dispatch = dispatch_transformed(envelope)
-            return dispatch if dispatch.is_a?(Hash) && dispatch[:duplicate]
+            dispatch = dispatch_transformed(envelope, stage: stage, task: task)
+            return dispatch if dispatch.is_a?(Hash) && (dispatch[:duplicate] || dispatch[:success] == false)
 
             payload.merge(outcome).merge(args: envelope[:args], task_id: payload[:task_id], durable: false)
           rescue StandardError => e
             handle_exception(e, level: :error, handled: false, operation: 'transformer.transform', task_id: payload[:task_id])
             raise
+          ensure
+            stage&.recover
           end
 
           def transform_chain(steps:, **payload)

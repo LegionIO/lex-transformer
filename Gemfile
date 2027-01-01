@@ -4,7 +4,7 @@ source 'https://rubygems.org'
 
 gemspec
 
-%w[legion-settings legion-data legion-transport lex-conditioner].each do |name|
+%w[legion-settings legion-data legion-transport].each do |name|
   paths = [File.expand_path(".ci-dependencies/#{name}", __dir__),
            File.expand_path("../#{name}", __dir__), File.expand_path("../../#{name}", __dir__)]
   path = paths.find { |candidate| File.directory?(candidate) && File.file?(File.join(candidate, "#{name}.gemspec")) }

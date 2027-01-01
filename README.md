@@ -8,7 +8,7 @@ Payload transformation for [LegionIO](https://github.com/LegionIO/LegionIO). The
 gem 'lex-transformer', '~> 0.4'
 ```
 
-Ruby 3.4+ is required. This release uses `legion-settings >= 1.4.5`, `legion-data >= 1.11.0`, `legion-transport >= 1.4.32`, and `lex-conditioner >= 0.4.0`. Install Conditioner 0.4.0 before upgrading Transformer. PR checks pin Conditioner and resolve the foundation gems from RubyGems. Standalone rendering does not start or require a database, broker, or LegionIO runtime.
+Ruby 3.4+ is required. This release uses `legion-settings >= 1.4.5`, `legion-data >= 1.11.29` and `legion-transport >= 1.4.32`. Transformer installs independently of other extensions. Standalone rendering does not start or require a database, broker, or LegionIO runtime.
 
 ## Standalone client
 
@@ -26,7 +26,7 @@ result[:result]              # { greeting: 'hello' }
 result[:definition_version]  # SHA-256 revision of the executed transform
 ```
 
-`transform(payload:, transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil)` returns a Hash. Standalone calls accept text input, plain text output and JSONPath scalars. Missing definitions return `error: 'definition_not_found'`. A failed condition returns `success: false`, `status: 'task.skipped'` and the Conditioner explanation. Malformed conditions and engine errors fail the call. Schema failures include `errors`.
+`transform(payload:, transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil)` returns a Hash. Standalone calls accept text input, plain text output and JSONPath scalars. Missing definitions return `error: 'definition_not_found'`. Schema failures include `errors`.
 
 ### Chains
 
@@ -45,7 +45,7 @@ Each step receives the accumulated input, previous object fields and the immedia
 
 ## Settings and named definitions
 
-Configure `extensions.transformer` through Legion Settings. The extension registers its defaults at startup. The SDK and host read the same live settings and request overlays. The following example defines a conditional notification.
+Configure `extensions.transformer` through Legion Settings. The extension registers its defaults at startup. The SDK and host read the same live settings and request overlays.
 
 ```json
 {
@@ -58,7 +58,6 @@ Configure `extensions.transformer` through Legion Settings. The extension regist
         "notify": {
           "transformation": "{\"accepted\":true}",
           "engine": "static",
-          "conditions": {"all": [{"fact": "allowed", "operator": "equal", "value": true}]},
           "schema": {"required_keys": ["accepted"], "types": {"accepted": "boolean"}}
         }
       }
@@ -68,10 +67,16 @@ Configure `extensions.transformer` through Legion Settings. The extension regist
 ```
 
 ```ruby
-client.transform(name: 'notify', payload: { allowed: true })
+client.transform(name: 'notify', payload: {}) # result includes { accepted: true }
 ```
 
-Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, `conditions`, or `steps`. An omitted or null condition leaves the definition unconditional; a malformed non-null condition fails closed. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. Existing `lex-transformer.definitions` entries remain available. An entry in `extensions.transformer.definitions` wins when both define the same name.
+Definitions may contain `transformation`, `engine`, `engine_options`, `schema`, or `steps`. Per-call engine options override definition options. An explicit transformation takes precedence over a name. String and symbol configuration keys are accepted at the schema and definition boundaries. Existing `lex-transformer.definitions` entries remain available. An entry in `extensions.transformer.definitions` wins when both define the same name.
+
+### Upgrading conditional definitions
+
+**Compatibility change in 0.4.6.** The released client could skip a condition when Conditioner was unavailable or evaluation failed. The client now treats only missing or null `conditions` as unconditional. Any other value, including `false` or an empty object, stops that step before rendering or sending and returns `{ success: false, status: 'transformer.failed', reason: :condition_requires_relationship }`. Loading Conditioner or supplying a pass flag cannot change this result. Duplicate string and symbol condition keys are invalid configuration.
+
+Before upgrading, identify callers that expect a synchronous condition verdict. Move the predicate and the literal mapping onto a persisted Tasker relationship between registered functions. For example, test `results.outcome` for equality with `accepted` and map `$.results.dispatch` with `engine: 'jsonpath'` and `schema: { type: 'object', required: ['value'] }`. Tasker routes the predicate to Conditioner first. Only a passing stage forwards the original result to Transformer. The SDK never submits a job on the caller's behalf.
 
 | Setting | Default | Purpose |
 |---|---|---|
@@ -122,14 +127,27 @@ Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `obj
 
 The actor uses `transform` to publish a task for the target runner. Its success response contains both `args` and `result`. Transformed business fields remain in `args` and cannot overwrite routing, identity or lineage. Ruby callers can still invoke `render_transformation`, `dispatch_transformed`, `dispatch_multiplied` and `send_task` directly. The host exposes only the two transformation entry points.
 
-- A persisted single-output task retains its original `task_id`, parent/master lineage, policy context, schema, engine options, schedule/occurrence, correlation and definition revision.
-- The stage updates the ordinary Task model with `task.queued`, JSON-serialized `function_args` and the outgoing `payload`, then publishes directly with `publish!`. Rendering and validation failures update the task status and JSON-serialized `results` without publishing.
+### Managed relationships
+
+The worker needs connected, shared Data storage supporting the bound Task operations (SQLite or PostgreSQL in Data 1.11.29). The decoded delivery must match the saved stage, input, tenant, lineage, parent result, literal mapping and destination. Transformer checks the complete graph revision and registered route, including the saved Conditioner handoff when applicable. Missing storage or a mismatched delivery returns `task.blocked` without publication.
+
+1. `Task.update_bound` checks the graph and completed parent while claiming `transformer.queued` as `task.dispatching`. Only the winner renders. The mapping must produce one Hash. Validation and rendering failures settle conditionally without sending.
+2. `Task.update_matching` checks that exact claim and stores the mapped `function_args` and dynamic destination on the original Task. The original input, results, relationship, entry binding and graph revision remain in the payload.
+3. `Task.update_bound` rechecks the graph, parent and prepared Task before changing the status to `task.queued`. The winner publishes a native dynamic message to the registered exchange and route with the same Task, message and correlation IDs. Only the destination can report completion.
+
+Confirmed unroutable or negatively acknowledged sends and known pre-send refusals can restore the original stage for normal delivery retry. On uncertain confirmation the worker records `task.unknown` and `transformer_publication` evidence if it still owns the unchanged queued row. A late failure cannot overwrite an advanced receiver. Duplicates never take over a dispatching, queued or unknown Task. Task writes and publication are separate operations. [Issue #14](https://github.com/LegionIO/lex-transformer/issues/14) tracks restart and confirmation recovery. A successful handoff reports `durable: false`.
+
+**Deployment gate.** Keep managed routes inactive until Tasker and Conditioner stage claims and the Host's pre-execution receiver claim are active and verified together. Exercise real RabbitMQ delivery, restart and duplicate pickup on the originating and remote workers. Do not mix unguarded consumers into those routes.
+
+### Legacy and untracked delivery
+
+- Unbound single-output tasks retain the existing flat or nested payload shape. A tracked Hash needs its saved Task. A call without a Task ID may publish directly.
 - With connected Data, fanout creates one ordinary Task model per child, including for legacy requests without a parent task ID, with distinct task and message identities, serialized child arguments, `parent_id` pointing to the transform task when present, and preserved master lineage. Each child is published directly. After all publications succeed, an existing parent becomes `task.multiplied`, denoting handoff rather than completion of child effects. Child IDs are created here because downstream actors default to `generate_task? false`.
 - Cancelled, terminal, or already-running tasks are not dispatched again, including legacy `running` and completed status names. Previously completed deliveries return successful duplicate outcomes without rewriting the task. Child depth and fanout limits are checked before creation.
-- Publication rejection raises. Task rows and broker publication are not an atomic operation: interrupted fanout may leave some children published, and redelivery may repeat work. There is no transactional outbox, execution lease, recorded-transformation replay, or exactly-once guarantee. Responses report `durable: false` even when Task rows are stored.
+- Publication rejection raises. If a two-item fanout stops after publishing the first item, retrying the unfinished parent can publish the first item again, followed by the second. There is no exactly-once guarantee.
 - Without connected Data/task storage, publication still uses `publish!`. An explicit `function` and full `runner_routing_key` are required when no database-backed `function_id` can be resolved. Use the full registered route, for example `lex.proof.runners.business.deliver` on exchange `lex.proof`. The original `<exchange>.<queue>.<function>` form also works.
 
-The subscription inherits the framework's prefetch default of two deliveries. Persistence uses the Task model's `create` and `update` methods.
+The subscription inherits the framework's prefetch default of two deliveries. It handles the handoff directly so the host does not create or complete another Task.
 
 ## Development
 
@@ -140,7 +158,7 @@ bundle exec rubocop -A
 bundle exec rspec --format json --out tmp/rspec_results.json --format progress --out tmp/rspec_progress.txt
 ```
 
-The regression suite uses real Legion JSON, Settings, Logging, Conditioner, SQLite task persistence, and local transport. No broker or LLM credentials are required.
+The regression suite uses real Legion JSON, Settings, Logging, disposable SQLite task persistence and local Transport. No broker or LLM credentials are required.
 
 ## License
 

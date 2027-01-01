@@ -26,9 +26,15 @@ RSpec.describe Legion::Extensions::Transformer::Definitions do
       expect(described_class.names).to contain_exactly('original', :notice)
       expect(described_class.fetch(:notice)).to include(transformation: '{"new":true}', engine_options: {})
       client = Legion::Extensions::Transformer::Client.new
-      expect(Legion::Extensions::Conditioner::Client).not_to receive(:new)
       expect(client.transform(name: 'notice', payload: {})).to include(success: true, result: { new: true })
       expect(client.transform(name: 'original', payload: {})).to include(success: true, result: { old: true })
+    end
+  end
+
+  it 'rejects ambiguous condition keys before normalization can erase a predicate' do
+    definition = { transformation: '{}', 'conditions' => false, conditions: nil }
+    Legion::Settings.with_overlay(extensions: { transformer: { definitions: { ambiguous: definition } } }) do
+      expect { described_class.fetch(:ambiguous) }.to raise_error(Legion::Extensions::Transformer::InvalidTransformation, /duplicate conditions/)
     end
   end
 

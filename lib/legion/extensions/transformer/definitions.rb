@@ -21,6 +21,7 @@ module Legion
             end
             return if raw.nil?
             raise Legion::Extensions::Transformer::InvalidTransformation, "transformer definition #{name} must be a Hash" unless raw.is_a?(Hash)
+            raise Legion::Extensions::Transformer::InvalidTransformation, 'duplicate conditions keys' if raw.key?(:conditions) && raw.key?('conditions')
 
             definition = raw.transform_keys(&:to_sym)
             definition[:engine] = definition[:engine].to_sym if definition[:engine]

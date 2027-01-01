@@ -11,7 +11,6 @@ require 'legion/logging'
 require 'legion/settings'
 require 'legion/json'
 require 'legion/extensions/transformer'
-require 'legion/extensions/conditioner/client'
 
 FileUtils.mkdir_p('tmp')
 Legion::Logging.setup(log_file: 'tmp/spec.log', log_stdout: false, async: false)
