@@ -86,6 +86,8 @@ module Legion
           def self.mapping_matches?(edge:, dispatch:, **)
             rules = edge[:options].to_s.strip.empty? ? {} : json_load(edge[:options])
             return false unless rules.is_a?(Hash) && !edge[:transformation].to_s.strip.empty?
+            # Local relationships use the mapping client before child creation, never this fleet stage.
+            return false unless rules.fetch(:local_operation, false) == false
 
             options = dispatch[:options]
             expected = edge.slice(:debug, :engine, :transformation).compact.merge(rules.slice(:schema, :engine_options))

@@ -133,7 +133,11 @@ Tracked Hash mappings require the Task model on the current shared Data connecti
 
 The worker needs connected, shared Data storage supporting the bound Task operations (SQLite or PostgreSQL in Data 1.11.29). The decoded delivery must match the saved stage, input, tenant, lineage, parent result, literal mapping and destination. Transformer checks the complete graph revision and registered route, including the saved Conditioner handoff when applicable. Missing storage or a mismatched delivery returns `task.blocked` without publication.
 
-A completed local source can trigger an immediate or delayed mapping without exposing the source remotely or assigning it a broker exchange. Its root Task may carry only the original `entry_binding` in its payload. The destination must still be registered, remotely invocable and reachable through its own exchange and route.
+A completed local source can trigger an immediate or delayed mapping without exposing the source remotely or assigning it a broker exchange. Its root Task may carry only the original `entry_binding` in its payload.
+
+The saved relationship controls delivery. For a local action (`options.local_operation: true`), Tasker can use `Client#transform` to select a Hash such as `$.results.next` before creating the child. The client only maps and validates the input. The fleet stage refuses local relationships and non-Boolean values even when the action has a broker route. A caller flag cannot change that decision.
+
+With `local_operation` omitted or set to `false`, the fleet destination must be registered, remotely invocable and reachable through its own exchange and route.
 
 1. Transformer verifies the original input and renders one Hash before claiming publication. Validation and rendering failures settle against the unchanged input without sending. Concurrent deliveries may render more than once, so use pure mappings. Only the winner of the `Task.update_bound` comparison can advance `transformer.queued` to `task.dispatching` against the saved graph and completed parent.
 2. `Task.update_matching` checks that exact claim and stores the mapped `function_args` and dynamic destination on the original Task. The original input, results, relationship, entry binding and graph revision remain in the payload.

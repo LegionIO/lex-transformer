@@ -62,6 +62,26 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   end
 
   context 'with a bound relationship' do
+    [true, 'false', nil].each do |location|
+      it "refuses fleet delivery to a remote-capable action with saved local_operation=#{location.inspect}" do
+        packet = managed_packet(edge_options: { local_operation: location })
+        saved = managed_child.values
+        bind_destination
+        outcome = runner.transform(**packet, local_operation: false)
+        expect(received).to be_empty
+        expect(managed_child.values).to eq(saved)
+        expect(outcome).to include(status: 'task.blocked', reason: :stage_identity_mismatch)
+      end
+    end
+
+    it 'keeps a fleet mapping on its saved route despite a caller claiming local delivery' do
+      condition = '{"all":[{"fact":"results.outcome","operator":"equal","value":"accepted"}]}'
+      packet = managed_packet(condition: condition, edge_options: { local_operation: false })
+      bind_destination
+      expect(runner.transform(**packet, local_operation: true)).to include(success: true)
+      expect(received).to contain_exactly(include(task_id: 12, args: { value: 2 }))
+    end
+
     [0, 5].each do |delay|
       it "hands off one mapped child of a local root after a #{delay}s relationship delay" do
         condition = '{"all":[{"fact":"results.outcome","operator":"equal","value":"accepted"}]}' if delay.positive?

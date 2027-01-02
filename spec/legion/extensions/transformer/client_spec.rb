@@ -5,6 +5,19 @@ require 'spec_helper'
 RSpec.describe Legion::Extensions::Transformer::Client do
   subject(:client) { described_class.new }
 
+  it 'selects only the next argument object from a relationship result and enforces the saved schema' do
+    args = { scope_ref: 'example', operation_id: 'process', input_ref: 'item-2', input_digest: 'a' * 64 }
+    mapping = { transformation: '$.results.next', engine: 'jsonpath', schema: { type: 'object', required: args.keys.map(&:to_s) }, engine_options: {} }
+    result = { request_revision: 2, next: args }
+    input = { results: result, args: result, function_args: { input_ref: 'item-1' } }
+    original = json_dump(input)
+    expect(client.transform(payload: input, **mapping)).to include(success: true, result: args, definition_version: be_a(String))
+    expect(json_dump(input)).to eq(original)
+    incomplete = result.merge(next: args.except(:input_digest))
+    invalid = input.merge(results: incomplete, args: incomplete)
+    expect(client.transform(payload: invalid, **mapping)).to include(success: false, status: 'transformer.validation_failed')
+  end
+
   it 'returns accumulated context for transform_chain and only the final rendering for transform with steps' do
     payload = { name: 'world' }
     steps = [{ transformation: '{"greeting":"hello <%= name %>"}' }, { transformation: '{"message":"<%= greeting %>!"}' }]

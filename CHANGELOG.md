@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.10] - 2027-01-01
+
+### Fixed
+- Block fleet mapping when the saved relationship specifies `local_operation: true` or a non-Boolean value, even if the action accepts remote delivery. Omitted and explicit `false` values keep existing fleet behavior.
+
 ## [0.4.9] - 2027-01-01
 
 ### Fixed

@@ -24,9 +24,9 @@ module TransformerStage
       extensions: [extension, origin].map { |row| row.values.except(:created, :updated) } }
   end
 
-  def managed_packet(mapping: { value: 2 }, condition: nil, engine: 'jsonpath', deadline: nil, direct: false, delay: 0, **registration)
+  def managed_packet(mapping: { value: 2 }, condition: nil, engine: 'jsonpath', deadline: nil, direct: false, delay: 0, edge_options: {}, **registration)
     rules = { schema: { type: 'object', required: ['value'] }, engine_options: { strict: true } }
-    graph = managed_graph(rules: rules, condition: condition, engine: engine, delay: delay, **registration)
+    graph = managed_graph(rules: rules.merge(edge_options), condition: condition, engine: engine, delay: delay, **registration)
     trigger, action = graph[:functions]
     worker = graph[:runners].first
     tenant = 'tenant-1'
