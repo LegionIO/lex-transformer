@@ -209,6 +209,18 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
       expect(received).to be_empty
     end
 
+    it 'blocks connected deliveries before accessing unloaded Task or graph models' do
+      packet = managed_packet
+      original = managed_child.values
+      bind_destination
+      [[], %w[task function runner extension]].each do |loaded|
+        allow(Legion::Data::Models).to receive(:loaded_models).and_return(loaded)
+        expect(runner.transform(**packet)).to include(status: 'task.blocked', reason: :stage_storage_unavailable, durable: false)
+      end
+      expect(managed_child.values).to eq(original)
+      expect(received).to be_empty
+    end
+
     it 'checks the saved deadline before rendering' do
       packet = managed_packet(deadline: '2001-01-01T00:00:00Z')
       expect(runner.transform(**packet)).to include(success: false, status: 'task.blocked')
@@ -410,6 +422,37 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     expect(engine.render(template, { task_id: task[:id] })).to eq('transformer.queued')
     expect(Legion::Data::Model::Task[task[:id]].status).to eq('transformer.queued')
     expect(received).to be_empty
+  end
+
+  it 'does not reuse a previously loaded Task after connecting with model autoload disabled' do
+    task = task_create
+    Legion::Data.shutdown
+    Legion::Settings.loader.settings[:data][:models][:autoload] = false
+    Legion::Data.setup_global
+    expect(Legion::Data.connected?).to be(true)
+    expect(runner.transform(transformation: '{}', task_id: task[:id], **target))
+      .to include(status: 'task.blocked', reason: :stage_storage_unavailable, durable: false)
+    expect(received).to be_empty
+  end
+
+  it 'leaves tracked legacy mappings untouched on fallback storage' do
+    task = task_create
+    allow(Legion::Data::Connection).to receive(:fallback_active?).and_return(true)
+    expect(runner.transform(transformation: '{}', task_id: task[:id], **target))
+      .to include(success: false, task_id: task[:id], status: 'task.blocked', reason: :stage_storage_unavailable)
+    expect(runner.transform(transformation: '[{}]', **target)).to include(success: false, reason: :stage_storage_unavailable)
+    expect(Legion::Data::Model::Task.count).to eq(1)
+    expect(Legion::Data::Model::Task[task[:id]].values).to eq(task)
+    expect(received).to be_empty
+  end
+
+  it 'requires registration models only for a registered legacy destination' do
+    task = task_create
+    allow(Legion::Data::Models).to receive(:loaded_models).and_return(%w[task])
+    expect(runner.transform(transformation: '{broken', task_id: task[:id], function_id: 1))
+      .to include(status: 'task.blocked', reason: :stage_storage_unavailable)
+    expect(runner.transform(transformation: '{}', task_id: task[:id], **target)).to include(success: true)
+    expect(received).to contain_exactly(include(task_id: task[:id], args: {}))
   end
 
   it 'records scalar client output as a failed stage without dispatch' do

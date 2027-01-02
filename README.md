@@ -127,6 +127,8 @@ Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `obj
 
 The actor uses `transform` to publish a task for the target runner. Its success response contains both `args` and `result`. Transformed business fields remain in `args` and cannot overwrite routing, identity or lineage. Ruby callers can still invoke `render_transformation`, `dispatch_transformed`, `dispatch_multiplied` and `send_task` directly. The host exposes only the two transformation entry points.
 
+Tracked Hash mappings require the Task model on the current shared Data connection. Registered targets also need Function, Runner and Extension. Managed relationships additionally need Chain and Relationship. Connected workers check storage before creating any fanout children, even without a parent Task. Fallback storage, missing models and stale model bindings return `task.blocked` with `reason: :stage_storage_unavailable` without sending.
+
 ### Managed relationships
 
 The worker needs connected, shared Data storage supporting the bound Task operations (SQLite or PostgreSQL in Data 1.11.29). The decoded delivery must match the saved stage, input, tenant, lineage, parent result, literal mapping and destination. Transformer checks the complete graph revision and registered route, including the saved Conditioner handoff when applicable. Missing storage or a mismatched delivery returns `task.blocked` without publication.

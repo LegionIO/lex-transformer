@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.8] - 2027-01-01
+
+### Fixed
+- Block tracked mappings when Data is using fallback storage or the required models are missing or bound to a previous connection. Return `task.blocked` with `reason: :stage_storage_unavailable` before publishing or changing the Task.
+- Check storage before creating legacy fanout children on connected workers and stop if a child handoff is refused.
+
 ## [0.4.7] - 2027-01-01
 
 ### Fixed

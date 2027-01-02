@@ -15,6 +15,7 @@ module Legion
         class Stage
           include Legion::JSON::Helper
           include Legion::Logging::Helper
+          extend Legion::Logging::Helper
           include Legion::Transport::Task::Protocol::Helper
 
           COMMITMENTS = %i[entry_binding relationship_snapshot target_revision bound_submission_key conditioner_publication transformer_publication].freeze
@@ -42,7 +43,7 @@ module Legion
 
               return
             end
-            return blocked(reason: :stage_storage_unavailable) unless storage_ready?
+            return blocked(reason: :stage_storage_unavailable) unless self.class.storage_ready?(graph: true)
 
             validate_bound(packet: packet, request: request)
           rescue Legion::JSON::ParseError => e
@@ -132,12 +133,25 @@ module Legion
             !row || row[:bound_submission_key] || self.class.bound_payload?(stored: payload)
           end
 
-          def storage_ready?(**)
-            return false unless Legion::Data.connected? && !Legion::Data::Connection.fallback_active? && Legion::Data::Models.loaded_models
+          def self.storage_ready?(graph: false, registered: false, **)
+            return false unless Legion::Data.connected? && !Legion::Data::Connection.fallback_active?
 
-            [Legion::Data::Model::Task, Legion::Data::Model::Chain, Legion::Data::Model::Relationship,
-             Legion::Data::Model::Function, Legion::Data::Model::Runner, Legion::Data::Model::Extension].all? do |model|
+            loaded = Array(Legion::Data::Models.loaded_models)
+            return false unless loaded.include?('task')
+            return false if (registered || graph) && !(%w[function runner extension] - loaded).empty?
+            return false if graph && !(%w[chain relationship] - loaded).empty?
+
+            # The inventory can survive a reconnect with model autoload disabled.
+            models = [Legion::Data::Model::Task]
+            models.push(Legion::Data::Model::Function, Legion::Data::Model::Runner, Legion::Data::Model::Extension) if registered || graph
+            models.push(Legion::Data::Model::Chain, Legion::Data::Model::Relationship) if graph
+            models.all? do |model|
               Legion::Data::Models.validate_shared_binding!(model: model)
+            rescue ::Sequel::Error => e
+              raise unless e.instance_of?(::Sequel::Error)
+
+              handle_exception(e, level: :warn, operation: :validate_transform_storage, model: model.name)
+              false
             end
           end
 
@@ -270,7 +284,7 @@ module Legion
           end
 
           def prepare(args:, definition_version:, **)
-            return blocked(reason: :stage_storage_unavailable) unless storage_ready?
+            return blocked(reason: :stage_storage_unavailable) unless self.class.storage_ready?(graph: true)
 
             lost = transition(expected: @original, values: { status: task_status(name: :dispatching) }, bound: true)
             return lost if lost
@@ -298,6 +312,8 @@ module Legion
 
           def prepare_legacy(task:, options:, message:, **)
             @id = options[:task_id]
+            return blocked(reason: :stage_storage_unavailable) unless self.class.storage_ready?(registered: options[:function_id])
+
             @original ||= self.class.snapshot(task: task)
             saved = @dispatch || stored(row: @original) || {}
             return blocked unless saved.is_a?(Hash)

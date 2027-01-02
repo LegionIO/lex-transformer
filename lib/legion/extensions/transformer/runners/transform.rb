@@ -20,7 +20,7 @@ module Legion
 
           def transform(transformation: nil, engine: nil, schema: nil, engine_options: {}, name: nil, steps: nil, **payload)
             log.info "[transformer] stage starting task_id=#{payload[:task_id]} function_id=#{payload[:function_id]}"
-            task = transform_task(task_id: payload[:task_id])
+            task = transform_task(task_id: payload[:task_id], function_id: payload[:function_id])
             stopped = transformer_stopped(task: task) if task
             return stopped if stopped
 

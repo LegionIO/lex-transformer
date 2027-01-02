@@ -34,7 +34,7 @@ module Legion
           end
 
           def dispatch_hash(options:, stage: nil, task: nil, **)
-            task ||= transform_task(task_id: options[:task_id])
+            task ||= transform_task(task_id: options[:task_id], function_id: options[:function_id])
             return unavailable_task(task_id: options[:task_id]) if options[:task_id] && !task
             return send_task(**options) unless task
 
@@ -86,7 +86,7 @@ module Legion
             raise ArgumentError, "transform output exceeds max_fanout #{max_fanout}" if items.length > max_fanout
 
             task = transform_task(task_id: payload[:task_id])
-            stopped = fanout_stopped(task: task, task_id: payload[:task_id])
+            stopped = fanout_stopped(task: task, task_id: payload[:task_id], function_id: payload[:function_id])
             return stopped if stopped
 
             metadata = payload.slice(*Legion::Transport::Task::Protocol::METADATA_FIELDS, :runner_id).except(:task_id, :message_id)
@@ -101,13 +101,19 @@ module Legion
                 )
                 child[:task_id] = row.pk
               end
-              send_task(**child)
+              dispatch = send_task(**child)
+              return dispatch if dispatch.is_a?(Hash) && dispatch[:success] == false
             end
             task&.update(status: task_status(name: :multiplied), results: json_dump(items))
             log.info "[transformer] fanout handed off parent_id=#{payload[:task_id]} children=#{items.size}"
           end
 
-          def fanout_stopped(task:, task_id:, **)
+          def fanout_stopped(task:, task_id:, function_id: nil, **)
+            # Connected fanout persists each child even when there is no parent Task.
+            if Legion::Data.connected? && !Legion::Extensions::Transformer::Helpers::Stage.storage_ready?(registered: function_id)
+              return unavailable_task(task_id: task_id)
+            end
+
             raise ArgumentError, 'transform task does not exist' if task_id && Legion::Data.connected? && !task
             return unless task
             return unavailable_task(task_id: task_id, reason: :stage_identity_mismatch) if bound_task?(task: task)
@@ -119,7 +125,7 @@ module Legion
             log.info "[transformer] publishing task_id=#{opts[:task_id]} function_id=#{opts[:function_id]}"
             return opts[:stage].publish(task_id: opts[:task_id]) if opts[:stage].is_a?(Legion::Extensions::Transformer::Helpers::Stage)
 
-            task = transform_task(task_id: opts[:task_id])
+            task = transform_task(task_id: opts[:task_id], function_id: opts[:function_id])
             return unavailable_task(task_id: opts[:task_id]) if opts[:task_id] && !task
             return unavailable_task(task_id: opts[:task_id], reason: :stage_identity_mismatch) if task && bound_task?(task: task)
 
@@ -150,8 +156,8 @@ module Legion
             { success: false, status: task_status(name: :transformer_failed), error: 'transform output must be a Hash or an Array of Hashes' }
           end
 
-          def transform_task(task_id:, **)
-            return unless Legion::Data.connected? && task_id
+          def transform_task(task_id:, function_id: nil, **)
+            return unless task_id && Legion::Extensions::Transformer::Helpers::Stage.storage_ready?(registered: function_id)
 
             task_id = Integer(task_id, 10) if task_id.is_a?(String) && task_id.match?(/\A\d+\z/)
             return unless task_id.is_a?(Integer) && task_id.positive?
