@@ -46,7 +46,7 @@ module Legion
             runner = graph[:runners].find { |row| row[:id] == function&.[](:runner_id) }
             extension = graph[:extensions].find { |row| row[:id] == runner&.[](:extension_id) }
             return unless [function, runner, extension].all? { |row| row && row[:active] && (row[:tenant_id].nil? || row[:tenant_id] == tenant_id) }
-            return unless function[:remote_invocable] && [function[:name], runner[:namespace], extension[:exchange]].none? { |value| value.to_s.strip.empty? }
+            return unless [function[:name], runner[:namespace]].all? { |value| value.is_a?(String) && !value.strip.empty? }
 
             { function: function, runner: runner, extension: extension }
           end
@@ -64,9 +64,13 @@ module Legion
             target = registration(graph: graph, function_id: edge[:action_id], tenant_id: tenant)
             return unless trigger && target && Legion::Data::Model::Task.idempotency_key_for(target) == dispatch[:target_revision]
 
+            # Only the action receives a new broker delivery.
+            exchange = target[:extension][:exchange]
+            return unless target[:function][:remote_invocable] && exchange.is_a?(String) && !exchange.strip.empty?
+
             runner = target[:runner]
             prefix = runner[:routing_key]
-            prefix = "#{target[:extension][:exchange]}.#{runner[:queue]}" if prefix.to_s.strip.empty?
+            prefix = "#{exchange}.#{runner[:queue]}" if prefix.to_s.strip.empty?
             name = target[:function][:name]
             expected = { runner_id: runner[:id], runner_class: runner[:namespace], function: name, runner_routing_key: "#{prefix}.#{name}",
                          trigger_function_id: edge[:trigger_id], trigger_runner_id: trigger[:runner][:id] }

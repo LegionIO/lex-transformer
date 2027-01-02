@@ -62,6 +62,73 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
   end
 
   context 'with a bound relationship' do
+    [0, 5].each do |delay|
+      it "hands off one mapped child of a local root after a #{delay}s relationship delay" do
+        condition = '{"all":[{"fact":"results.outcome","operator":"equal","value":"accepted"}]}' if delay.positive?
+        packet = managed_packet(direct: true, delay: delay, source: { remote_invocable: false }, source_exchange: nil, condition: condition)
+        root = Legion::Data::Model::Task[10].values
+        bind_destination
+        expect(runner.transform(**packet)).to include(success: true, task_id: 12, args: { value: 2 }, durable: false)
+        expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.queued')
+        expect(received).to contain_exactly(include(task_id: 12, parent_id: 10, master_id: 10, chain_id: 4, relationship_id: 5,
+                                                    function_id: packet[:function_id], args: { value: 2 }))
+        expect(managed_child.task_delay).to eq(delay)
+        expect(json_load(managed_child.payload)).to include(json_load(root[:payload]))
+        expect(Legion::Data::Model::Task[10].values).to eq(root)
+      end
+    end
+
+    it 'accepts a completed local trigger with a canonical envelope and checks its deadline' do
+      packet = managed_packet(source: { remote_invocable: false })
+      bind_destination
+      parent = Legion::Data::Model::Task[11]
+      saved = json_load(parent.payload)
+      parent.update(payload: json_dump(saved.merge(options: saved[:options].merge(deadline_at: '2001-01-01T00:00:00Z'))))
+      expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+      expect(received).to be_empty
+      parent.update(payload: json_dump(saved))
+      expect(runner.transform(**packet)).to include(success: true, task_id: 12)
+      expect(received).to contain_exactly(include(args: { value: 2 }))
+    end
+
+    it 'recognizes a locally run remote-capable root on a later hop with a separate parent' do
+      packet = managed_packet
+      root = Legion::Data::Model::Task[10]
+      root.update(payload: json_dump(json_load(root.payload).slice(:entry_binding)))
+      bind_destination
+      expect(runner.transform(**packet)).to include(success: true)
+      expect(received).to contain_exactly(include(parent_id: 11, master_id: 10, args: { value: 2 }))
+    end
+
+    [{ child_remote: false }, { child_remote: false, delay: 5 }, { child_exchange: ' ' }, { source: { active: false } },
+     { source: { tenant_id: 'other' } }].each do |attributes|
+      it "holds an ineligible registration even under its own graph revision: #{attributes}" do
+        source = attributes.fetch(:source, {}).merge(remote_invocable: false)
+        packet = managed_packet(direct: true, **attributes, source: source)
+        original = managed_child.values
+        bind_destination
+        expect(runner.transform(**packet)).to include(status: 'task.blocked', reason: :stage_identity_mismatch)
+        expect(managed_child.values).to eq(original)
+        expect(received).to be_empty
+      end
+    end
+
+    it 'rejects an incomplete canonical envelope or cancelled local root' do
+      packet = managed_packet(direct: true, source: { remote_invocable: false })
+      bind_destination
+      root = Legion::Data::Model::Task[10]
+      payload = root.payload
+      [{ message_type: 'dynamic' }, { options: nil }, { execution: {} }].each do |fields|
+        root.update(payload: json_dump(json_load(payload).merge(fields)))
+        expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+      end
+      root.update(payload: payload, bound_submission_key: 'b' * 64)
+      expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+      root.update(bound_submission_key: nil, cancelled_at: Time.now)
+      expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+      expect(received).to be_empty
+    end
+
     it 'claims two concurrent decoded deliveries once and publishes the mapped arguments under the original identity' do
       packet = managed_packet
       original = json_load(managed_child.payload)

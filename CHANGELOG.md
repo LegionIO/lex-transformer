@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.9] - 2027-01-01
+
+### Fixed
+- Allow a completed local source to trigger a mapped fleet child, including after a relationship delay. Recognize a local root stored with only its original entry binding. Keep active registration, tenant, graph, input and deadline checks, and require a remotely invocable destination with an exchange.
+
 ## [0.4.8] - 2027-01-01
 
 ### Fixed

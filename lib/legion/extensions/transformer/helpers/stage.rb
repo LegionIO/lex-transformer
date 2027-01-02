@@ -245,9 +245,17 @@ module Legion
           def eligible?(**)
             now = Time.now
             [@original, @parent, @root].all? do |row|
-              options = stored(row: row)[:options]
+              saved = stored(row: row)
+              options = local_root?(row: row, saved: saved) ? {} : saved[:options]
               !row[:cancelled_at] && options.is_a?(Hash) && deadlines_valid?(row: row, options: options, now: now)
             end
+          end
+
+          # A completed local root has no transport envelope, even on later hops.
+          def local_root?(row:, saved:, **)
+            return false unless row[:id] == @root[:id] && saved.keys == [:entry_binding]
+
+            row.values_at(:master_id, :relationship_id, :bound_submission_key, :idempotency_key, :attempt_id, :execution_token).all?(&:nil?)
           end
 
           def deadlines_valid?(row:, options:, now: Time.now, **)
