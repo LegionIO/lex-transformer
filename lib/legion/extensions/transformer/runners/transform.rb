@@ -47,7 +47,9 @@ module Legion
               return outcome.merge(task_id: payload[:task_id], durable: false)
             end
 
-            envelope = payload.merge(args: outcome.fetch(:result), definition_version: outcome.fetch(:definition_version),
+            # The mapping digest describes this render. A saved source revision belongs to the task.
+            version = stage.input.to_h.fetch(:definition_version, outcome.fetch(:definition_version))
+            envelope = payload.merge(args: outcome.fetch(:result), definition_version: version,
                                      engine: engine, schema: schema, engine_options: engine_options)
             dispatch = dispatch_transformed(envelope, stage: stage, task: task)
             return dispatch if dispatch.is_a?(Hash) && (dispatch[:duplicate] || dispatch[:success] == false)

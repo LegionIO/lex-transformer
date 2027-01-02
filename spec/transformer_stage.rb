@@ -47,10 +47,10 @@ module TransformerStage
       task_id: 12, message_id: 12, correlation_id: 'correlation-1', parent_id: parent_id, master_id: 10, depth: direct ? 1 : 2, chain_id: 4, relationship_id: 5,
       function_id: action[:id], runner_id: worker[:id], function: 'run', runner_class: worker[:namespace], runner_routing_key: 'lex.example.runners.worker.run',
       trigger_function_id: trigger[:id], trigger_runner_id: trigger[:runner_id], tenant_id: tenant, principal_id: 'alice', principal_type: 'user',
-      source: 'scheduler', schedule_id: 8, occurrence_id: 'occurrence-1', deadline_at: deadline, debug: false,
+      source: 'scheduler', schedule_id: 8, occurrence_id: 'occurrence-1', definition_version: 7, deadline_at: deadline, debug: false,
       transformation: '$.results.dispatch', engine: engine, **rules, function_args: args, args: results, results: results
     }.compact
-    input = input.except(:source, :schedule_id, :occurrence_id, :principal_id, :principal_type).merge(correlation_id: parent_id) if direct
+    input = input.except(:source, :schedule_id, :occurrence_id, :definition_version, :principal_id, :principal_type).merge(correlation_id: parent_id) if direct
     options = input.merge(type: 'transform', exchange: 'task', routing_key: 'task.subtask.transform')
     target = { function: action, runner: worker, extension: graph[:extensions].first }
     dispatch = { message_type: 'transform', options: options, entry_binding: binding, relationship_type: 'chain', child_index: 0,

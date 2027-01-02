@@ -73,8 +73,12 @@ module Legion
 
             saved = @dispatch.key?(:message_type) ? @dispatch[:options] : @dispatch
             return false unless saved.is_a?(Hash)
+            return false unless saved.fetch(:local_operation, false) == false
             return true unless saved.key?(:transformation)
             return false unless request[:name].nil? && request[:steps].nil?
+
+            source = @dispatch.slice(:schedule_id, :occurrence_id, :definition_version, :chain_id, :tenant_id, :function_id, :function, :runner_class)
+            return false unless saved.slice(*source.keys).eql?(source)
 
             expected = { task_id: @id, engine: nil, schema: nil, engine_options: {} }.merge(saved.slice(*INPUT))
             expected.delete(:conditions) if @dispatch[:message_type] == 'subtask'
@@ -85,6 +89,7 @@ module Legion
             return false if @original[:function_args] && !json_load(@original[:function_args]).eql?(supplied[:args])
 
             lineage = { depth: 0 }.merge(packet.slice(*LINEAGE))
+            @input = saved
             @original.slice(*LINEAGE).compact.all? { |key, value| lineage[key].eql?(value) }
           end
 
@@ -332,16 +337,22 @@ module Legion
             @message = message
             exchange = message.exchange.declaration(name: message.publish_exchange_name, tenant_id: options[:tenant_id])
             @identity = { message_id: message.message_id, correlation_id: message.correlation_id, exchange: exchange[:name], routing_key: message.routing_key }
-            @prepared = if saved.key?(:message_type) && saved[:options].is_a?(Hash)
-                          saved.merge(options: saved[:options].merge(options))
-                        else
-                          saved.merge(options)
-                        end
+            @prepared = legacy_payload(saved: saved, options: options)
             lost = transition(expected: @original, values: { status: task_status(name: :dispatching) })
             return lost if lost
 
             values = { status: task_status(name: :queued), function_args: json_dump(options[:args]), payload: json_dump(@prepared) }
             transition(expected: @expected, values: values)
+          end
+
+          def legacy_payload(saved:, options:, **)
+            return saved.merge(options) unless saved.key?(:message_type) && saved[:options].is_a?(Hash)
+
+            destination = saved[:options].merge(options)
+            return saved.merge(options: destination) unless saved[:message_type] == 'transform' && @original[:parent_id].nil?
+
+            destination[:routing_key] = @identity.fetch(:routing_key)
+            saved.merge(message_type: Legion::Transport::Task::Protocol::MESSAGE_TYPES.fetch(:dynamic), options: destination)
           end
 
           def legacy_destination?(message:, options:, **)

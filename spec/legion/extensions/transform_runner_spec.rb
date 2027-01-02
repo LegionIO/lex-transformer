@@ -481,7 +481,7 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     action = Legion::Data::Model::Function.create(runner_id: worker.id, name: 'deliver')
     options = { function_id: action.id, function: 'deliver', runner_class: worker.namespace, args: { batch: 1 },
                 runner_routing_key: 'lex.proof.runners.business.deliver', routing_key: 'task.subtask.transform',
-                transformation: '{"value":2}', schedule_id: 8, occurrence_id: 3 }
+                transformation: '{"value":2}', schedule_id: 8, occurrence_id: 3, definition_version: 7 }
     task = task_create(function_id: action.id, payload: json_dump(options), function_args: json_dump(options[:args]))
     packet = decoded_transform(**options, task_id: task[:id])
     expect { runner.transform(**packet) }.to raise_error(Legion::Transport::PublishRejected)
@@ -493,7 +493,38 @@ RSpec.describe Legion::Extensions::Transformer::Runners::Transform do
     worker.update(routing_key: 'lex.proof.runners.business')
     expect(runner.transform(**packet)).to include(success: true, args: { value: 2 })
     expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.queued')
-    expect(received).to contain_exactly(include(task_id: task[:id], args: { value: 2 }, schedule_id: 8, occurrence_id: 3))
+    expect(received).to contain_exactly(include(task_id: task[:id], args: { value: 2 }, schedule_id: 8, occurrence_id: 3, definition_version: 7))
+    expect(json_load(Legion::Data::Model::Task[task[:id]].payload)).to include(definition_version: 7)
+  end
+
+  it 'hands off a mapped canonical source once under its saved revision and registered route' do
+    action = managed_graph(rules: {}, condition: nil, engine: 'jsonpath', delay: 0)[:functions].last
+    identity = { schedule_id: 8, occurrence_id: 3, definition_version: 7, chain_id: 4, tenant_id: 'tenant-1',
+                 function_id: action[:id], function: 'run', runner_class: 'Example::Worker' }
+    options = identity.merge(source: 'scheduler', depth: 0, runner_routing_key: 'lex.example.runners.worker.run', routing_key: 'task.subtask.transform',
+                             args: { batch: 1 }, transformation: '{"value":2,"definition_version":99}')
+    saved = identity.merge(message_type: 'transform', options: options, graph_revision: 'a' * 64)
+    task = task_create(function_id: action[:id], tenant_id: identity[:tenant_id], depth: 0, payload: json_dump(saved), function_args: json_dump(options[:args]))
+    packet = decoded_transform(**options, task_id: task[:id])
+    bind_destination
+    expect(runner.transform(**packet, definition_version: 8)).to include(reason: :stage_identity_mismatch)
+    expect(Legion::Data::Model::Task[task[:id]].values).to eq(task)
+    row = Legion::Data::Model::Task[task[:id]]
+    [saved.merge(definition_version: 8), saved.merge(options: options.merge(local_operation: true))].each do |changed|
+      row.update(payload: json_dump(changed))
+      expect(runner.transform(**packet)).to include(reason: :stage_identity_mismatch)
+      expect(row.refresh.status).to eq('transformer.queued')
+    end
+    expect(received).to be_empty
+    row.update(payload: json_dump(saved))
+    args = { value: 2, definition_version: 99 }
+    expect(runner.transform(**packet)).to include(success: true, definition_version: /\A[0-9a-f]{64}\z/, args: args)
+    expect(runner.transform(**packet)).to include(duplicate: true, status: 'task.queued')
+    expect(received).to contain_exactly(include(identity.merge(task_id: task[:id], args: args)))
+    expect(published_headers.first).to include(identity)
+    expect(json_load(row.refresh.function_args)).to eq(args)
+    destination = options.merge(task_id: task[:id], args: args, routing_key: options[:runner_routing_key])
+    expect(json_load(row.payload)).to match(saved.merge(message_type: 'dynamic', options: include(destination)))
   end
 
   it 'preserves the native Task template binding only for enabled ERB operations' do

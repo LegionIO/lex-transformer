@@ -127,6 +127,8 @@ Supported type names are `string`, `integer`, `number`, `float`, `boolean`, `obj
 
 The actor uses `transform` to publish a task for the target runner. Its success response contains both `args` and `result`. Transformed business fields remain in `args` and cannot overwrite routing, identity or lineage. Ruby callers can still invoke `render_transformation`, `dispatch_transformed`, `dispatch_multiplied` and `send_task` directly. The host exposes only the two transformation entry points.
 
+The runner returns the mapping digest as `definition_version`. When the saved input already has a revision, the Task and destination message keep that value. For example, a schedule at revision 7 keeps `definition_version: 7` through mapping. A canonical source Task advances from `transform` to `dynamic` with its registered destination route and mapped arguments. Without a saved revision, the outgoing message carries the mapping digest.
+
 Tracked Hash mappings require the Task model on the current shared Data connection. Registered targets also need Function, Runner and Extension. Managed relationships additionally need Chain and Relationship. Connected workers check storage before creating any fanout children, even without a parent Task. Fallback storage, missing models and stale model bindings return `task.blocked` with `reason: :stage_storage_unavailable` without sending.
 
 ### Managed relationships

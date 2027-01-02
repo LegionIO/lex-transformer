@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.11] - 2027-01-02
+
+### Fixed
+- Preserve the saved source revision in the Task and destination message during mapping. The runner still returns the mapping digest. Canonical roots advance to the registered dynamic route with their original occurrence metadata.
+
 ## [0.4.10] - 2027-01-01
 
 ### Fixed
