@@ -1,23 +1,26 @@
 # frozen_string_literal: true
 
-require_relative 'base'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Liquid < Base
+        class Liquid < Legion::Extensions::Transformer::Engines::Base
           def name
             :liquid
           end
 
-          def render(template, payload, **_opts)
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
+
+            template, payload = args.empty? ? options.values_at(:template, :payload) : args
             require 'liquid'
             liquid_template = ::Liquid::Template.parse(template)
             liquid_template.render(stringify_keys(payload))
           end
-
-          private
 
           def stringify_keys(hash)
             hash.each_with_object({}) do |(k, v), result|

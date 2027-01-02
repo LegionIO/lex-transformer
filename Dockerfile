@@ -1,5 +1,5 @@
 FROM legionio/legion:latest
-LABEL maintainer="Matthew Iverson <matthewdiverson@gmail.com>"
+LABEL org.opencontainers.image.source="https://github.com/LegionIO/lex-transformer"
 
 RUN mkdir /etc/legionio
 RUN apk update && apk add build-base tzdata gcc git

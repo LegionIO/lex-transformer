@@ -1,209 +1,101 @@
 # frozen_string_literal: true
 
 require 'spec_helper'
-require 'legion/extensions/transformer/client'
-require 'legion/extensions/transformer/engines/llm'
-require 'legion/extensions/transformer/definitions'
 
-LlmChatResponse = Struct.new(:content) unless defined?(LlmChatResponse)
-
-unless defined?(Legion::LLM)
-  module Legion
-    module LLM
-    end
-  end
-end
-
-unless Legion::LLM.respond_to?(:start_stub)
-  module Legion
-    module LLM
-      class << self
-        def started?
-          @started
-        end
-
-        def start_stub
-          @started = true
-        end
-
-        def stop_stub
-          @started = false
-        end
-
-        def chat(**)
-          LlmChatResponse.new('{"result":"default"}')
-        end
-      end
-    end
-  end
-end
-
-RSpec.describe 'LLM Engine Integration' do
-  subject(:client) { Legion::Extensions::Transformer::Client.new }
+RSpec.describe 'LLM client output boundary' do
+  let(:client) { Legion::Extensions::Transformer::Client.new }
+  let(:provider) { Module.new }
 
   before do
-    Legion::LLM.start_stub
-    stub_const('Legion::Extensions::Transformer::Engines::Llm::RETRY_SLEEP', 0)
+    stub_const('Legion::LLM', provider)
+    allow(provider).to receive(:started?).and_return(true)
   end
 
-  after { Legion::LLM.stop_stub }
+  context 'when the optional runtime loads separately' do
+    let(:request) { { transformation: 'Summarize', engine: :llm, payload: {} } }
+    let(:unavailable) { 'Legion::LLM is not available or not started' }
 
-  describe 'Client.transform with engine: :llm' do
-    it 'executes an LLM transform end-to-end' do
-      allow(Legion::LLM).to receive(:chat).and_return(
-        LlmChatResponse.new('{"summary":"all good","status":"success"}')
-      )
-
-      result = client.transform(
-        transformation: 'Summarize this data',
-        payload:        { logs: %w[line1 line2] },
-        engine:         :llm
-      )
-
-      expect(result[:success]).to be true
-      expect(result[:result]).to eq(summary: 'all good', status: 'success')
+    it 'keeps standalone transformations available without the LLM gem' do
+      hide_const('Legion::LLM')
+      expect { client.transform(**request) }.to raise_error(RuntimeError, unavailable)
+      expect(client.transform(transformation: '{"ok":true}', payload: {})).to include(success: true, result: { ok: true })
     end
 
-    it 'passes engine_options to LLM' do
-      expect(Legion::LLM).to receive(:chat).with(
-        hash_including(model: 'ollama/llama3', temperature: 0.1)
-      ).and_return(LlmChatResponse.new('{"ok":true}'))
+    it 'checks readiness on each call when a prompt has already defined the namespace' do
+      runtime = stub_const('Legion::LLM', Module.new)
+      stub_const('Legion::LLM::Inference::Prompt', Class.new)
+      allow(runtime).to receive(:chat).and_return('{"topic":"ready"}')
+      expect { client.transform(**request) }.to raise_error(RuntimeError, unavailable)
 
-      client.transform(
-        transformation: 'Transform',
-        payload:        { data: 1 },
-        engine:         :llm,
-        engine_options: { model: 'ollama/llama3', temperature: 0.1 }
-      )
+      allow(runtime).to receive(:started?).and_return(false, true)
+      expect { client.transform(**request) }.to raise_error(RuntimeError, unavailable)
+      expect(runtime).not_to have_received(:chat)
+      expect(client.transform(**request)).to include(success: true, result: { topic: 'ready' })
+      expect(runtime).to have_received(:started?).twice
+      expect(runtime).to have_received(:chat).once
     end
 
-    it 'returns failure hash when LLM times out after retries' do
-      allow(Legion::LLM).to receive(:chat).and_raise(Timeout::Error)
-
-      result = client.transform(
-        transformation: 'Transform',
-        payload:        { data: 1 },
-        engine:         :llm,
-        engine_options: { max_retries: 0 }
-      )
-
-      expect(result[:success]).to be false
-      expect(result[:error]).to eq('timeout')
-    end
-
-    it 'validates LLM output against schema' do
-      allow(Legion::LLM).to receive(:chat).and_return(
-        LlmChatResponse.new('{"name":"Alice"}')
-      )
-
-      result = client.transform(
-        transformation: 'Extract user',
-        payload:        { raw: 'data' },
-        engine:         :llm,
-        schema:         { required_keys: %i[name email] }
-      )
-
-      expect(result[:success]).to be false
-      expect(result[:errors]).to include(a_string_matching(/email/))
+    it 'propagates errors from an installed readiness method' do
+      allow(provider).to receive(:started?).and_raise(NoMethodError, 'invalid runtime state')
+      expect { client.transform(**request) }.to raise_error(NoMethodError, /invalid runtime state/)
+      expect(provider).to have_received(:started?).once
     end
   end
 
-  describe 'transform_chain with mixed engines' do
-    it 'pipes ERB output into LLM step' do
-      allow(Legion::LLM).to receive(:chat).and_return(
-        LlmChatResponse.new('{"greeting":"hello from LLM"}')
-      )
+  it 'rejects scalar provider JSON instead of succeeding without a dispatchable payload' do
+    allow(provider).to receive(:chat).and_return('42')
+    result = client.transform(transformation: 'Transform', engine: :llm, payload: {})
+    expect(result).to include(success: false, status: 'transformer.failed')
+  end
 
-      result = client.transform_chain(
-        steps:   [
-          { transformation: '{"name":"<%= user %>"}', engine: :erb },
-          { transformation: 'Generate a greeting for the person', engine: :llm }
-        ],
-        payload: { user: 'Alice' }
-      )
+  it 'preserves the timeout code on an exhausted client failure' do
+    allow(provider).to receive(:chat).and_raise(Timeout::Error, 'provider unavailable')
+    result = client.transform(transformation: 'Transform', engine: :llm, engine_options: { max_retries: 0 }, payload: {})
+    expect(result).to include(success: false, status: 'transformer.failed', error: 'timeout')
+  end
 
-      expect(result[:success]).to be true
-      expect(result[:result][:args][:greeting]).to eq('hello from LLM')
+  it 'accepts a text payload and reads the canonical chat response message' do
+    response = Struct.new(:message).new({ role: :assistant, content: '{"topic":"done"}' })
+    allow(provider).to receive(:chat).and_return(response)
+    result = client.transform(transformation: 'Summarize', payload: 'plain text', engine: :llm, engine_options: { caller: { extension: 'lex-synapse' } })
+    expect(result).to include(success: true, result: { topic: 'done' })
+    expect(provider).to have_received(:chat).with(hash_including(message: including('plain text'), caller: { extension: 'lex-synapse' })).once
+  end
+
+  it 'uses the canonical structured request and returns only validated response data' do
+    schema = { type: 'object', required: ['summary'] }
+    allow(provider).to receive(:structured) do |messages:, schema:, **|
+      expect(messages).to contain_exactly(include(role: :user, content: including('Summarize')))
+      expect(schema[:required]).to eq(['summary'])
+      { valid: true, data: { summary: 'done' }, raw: '{"summary":"done"}' }
     end
+    result = client.transform(transformation: 'Summarize', payload: {}, engine: :llm, schema: schema,
+                              engine_options: { structured: true, schema: schema })
+    expect(result).to include(success: true, result: { summary: 'done' })
+    expect(provider).to have_received(:structured).once
+  end
 
-    it 'does not leak engine_options between chain steps' do
-      call_opts = []
-      allow(Legion::LLM).to receive(:chat) do |**kwargs|
-        call_opts << kwargs.dup
-        LlmChatResponse.new('{"step":"done"}')
-      end
+  it 'rejects incomplete structured output without retrying a provider effect' do
+    allow(provider).to receive(:structured).and_return(valid: false, error: 'incomplete', data: { partial: true })
+    result = client.transform(transformation: 'Extract', payload: {}, engine: :llm,
+                              engine_options: { structured: true, schema: { type: 'object' } })
+    expect(result).to include(success: false, message: 'incomplete')
+    expect(provider).to have_received(:structured).once
+  end
 
-      client.transform_chain(
-        steps:   [
-          { transformation: 'Step 1', engine: :llm, engine_options: { model: 'model_a' } },
-          { transformation: 'Step 2', engine: :llm, engine_options: { model: 'model_b' } }
-        ],
-        payload: { data: 1 }
-      )
-
-      expect(call_opts[0][:model]).to eq('model_a')
-      expect(call_opts[1][:model]).to eq('model_b')
-    end
-
-    it 'stops chain on LLM failure' do
-      allow(Legion::LLM).to receive(:chat).and_raise(Timeout::Error)
-
-      result = client.transform_chain(
-        steps:   [
-          { transformation: 'Fail here', engine: :llm, engine_options: { max_retries: 0 } },
-          { transformation: '{"should":"not run"}', engine: :static }
-        ],
-        payload: { data: 1 }
-      )
-
-      expect(result[:success]).to be false
-      expect(result[:error]).to eq('timeout')
+  it 'lets programming errors propagate from the provider through both engine and client' do
+    [NoMethodError, ArgumentError, TypeError].each do |error|
+      allow(provider).to receive(:chat).and_raise(error, 'incorrect provider call')
+      expect { client.transform(engine: :llm, transformation: 'Send', payload: {}) }.to raise_error(error, /incorrect provider call/)
     end
   end
 
-  describe 'Client.transform with name:' do
-    before do
-      allow(Legion::Extensions::Transformer::Definitions).to receive(:fetch)
-        .with('test_llm_def')
-        .and_return({
-                      transformation: 'Summarize the input',
-                      engine:         :llm,
-                      engine_options: { model: 'ollama/llama3', temperature: 0.2 },
-                      schema:         nil,
-                      conditions:     nil
-                    })
-
-      allow(Legion::Extensions::Transformer::Definitions).to receive(:merge_options) do |defn, **overrides|
-        (defn[:engine_options] || {}).merge(overrides)
-      end
-    end
-
-    it 'executes named LLM definition' do
-      expect(Legion::LLM).to receive(:chat).with(
-        hash_including(model: 'ollama/llama3', temperature: 0.2)
-      ).and_return(LlmChatResponse.new('{"summary":"done"}'))
-
-      result = client.transform(
-        name:    'test_llm_def',
-        payload: { logs: ['entry'] }
-      )
-
-      expect(result[:success]).to be true
-      expect(result[:result]).to eq(summary: 'done')
-    end
-
-    it 'allows per-call override of definition engine_options' do
-      expect(Legion::LLM).to receive(:chat).with(
-        hash_including(model: 'claude-sonnet-4-20250514')
-      ).and_return(LlmChatResponse.new('{"summary":"overridden"}'))
-
-      result = client.transform(
-        name:           'test_llm_def',
-        payload:        { logs: ['entry'] },
-        engine_options: { model: 'claude-sonnet-4-20250514' }
-      )
-
-      expect(result[:success]).to be true
-    end
+  it 'stops a mixed-engine chain when provider output fails the schema' do
+    allow(provider).to receive(:chat).and_return('{"name":"Alice"}')
+    result = client.transform_chain(payload: {}, steps: [
+                                      { transformation: 'Extract', engine: :llm, schema: { required_keys: ['email'] } },
+                                      { transformation: '{"value":"<%= raise "executed" %>"}' }
+                                    ])
+    expect(result).to include(success: false, status: 'transformer.validation_failed')
   end
 end

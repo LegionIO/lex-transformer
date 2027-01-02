@@ -1,30 +1,23 @@
 # frozen_string_literal: true
 
+require 'legion/transport'
+require 'legion/transport/messages/dynamic'
+
 module Legion
   module Extensions
     module Transformer
       module Transport
         module Messages
-          class Message < Legion::Transport::Message
-            def type
-              'task'
-            end
-
-            def message
-              @options[:function] = function.values[:name]
-              @options
-            end
-
+          class Message < Legion::Transport::Messages::Dynamic
             def routing_key
-              "#{function.runner.extension.values[:name]}.#{function.runner.values[:name]}.#{function.values[:name]}"
-            end
+              return @options[:routing_key] if @options[:routing_key]
 
-            def exchange
-              Legion::Transport::Exchange.new(function.runner.extension.values[:exchange])
-            end
+              prefix = function.runner.values[:routing_key]
+              return "#{prefix}.#{function.values[:name]}" unless prefix.to_s.empty?
 
-            def function
-              @function ||= Legion::Data::Model::Function[@options[:function_id]]
+              return @options[:runner_routing_key] if @options[:runner_routing_key]
+
+              super
             end
           end
         end

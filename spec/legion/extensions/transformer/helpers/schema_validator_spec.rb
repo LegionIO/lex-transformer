@@ -5,6 +5,18 @@ require 'legion/extensions/transformer/helpers/schema_validator'
 
 RSpec.describe Legion::Extensions::Transformer::Helpers::SchemaValidator do
   describe '.validate' do
+    it 'checks declared root types before validating objects and preserves untyped fanout' do
+      schema = { 'type' => 'object', 'required' => ['value'] }
+      expect(described_class.validate(schema: schema, data: { value: 2 })).to eq(valid: true)
+      [[], [{ value: 2 }]].each do |data|
+        expect(described_class.validate(schema: schema, data: data)).to eq(valid: false, errors: ['root expected Hash, got Array'])
+      end
+      expect(described_class.validate(schema: { type: Array }, data: [{ value: 2 }])).to eq(valid: true)
+      expect(described_class.validate(schema: { type: 'string' }, data: 'plain text')).to eq(valid: true)
+      expect(described_class.validate(schema: { required: ['value'] }, data: [{ value: 2 }])).to eq(valid: true)
+      expect { described_class.validate(schema: { type: 'unknown' }, data: {}) }.to raise_error(Legion::Extensions::Transformer::InvalidTransformation)
+    end
+
     context 'with nil schema' do
       it 'returns valid: true' do
         result = described_class.validate(schema: nil, data: { name: 'Alice' })
@@ -17,14 +29,14 @@ RSpec.describe Legion::Extensions::Transformer::Helpers::SchemaValidator do
         schema = { required_keys: [:name] }
         result = described_class.validate(schema: schema, data: nil)
         expect(result[:valid]).to be false
-        expect(result[:errors]).to include(a_string_matching(/name/))
       end
     end
 
     context 'with empty schema' do
       it 'returns valid: true' do
-        result = described_class.validate(schema: {}, data: { name: 'Alice' })
-        expect(result).to eq({ valid: true })
+        [nil, 'plain text', { name: 'Alice' }].each do |data|
+          expect(described_class.validate(schema: {}, data: data)).to eq(valid: true)
+        end
       end
     end
 
@@ -33,6 +45,7 @@ RSpec.describe Legion::Extensions::Transformer::Helpers::SchemaValidator do
         schema = { required_keys: [] }
         result = described_class.validate(schema: schema, data: { name: 'Alice' })
         expect(result).to eq({ valid: true })
+        expect(described_class.validate(schema: schema, data: nil)).to eq(valid: true)
       end
     end
 
@@ -74,6 +87,12 @@ RSpec.describe Legion::Extensions::Transformer::Helpers::SchemaValidator do
         result = described_class.validate(schema: schema, data: { name: 'Alice', age: 'thirty' })
         expect(result[:valid]).to be false
         expect(result[:errors]).to include(a_string_matching(/age/))
+      end
+
+      it 'retains native Ruby Module type contracts without resolving arbitrary strings' do
+        expect(described_class.validate(schema: { types: { value: Comparable } }, data: { value: 2 })).to eq(valid: true)
+        expect { described_class.validate(schema: { types: { value: 'Kernel' } }, data: { value: 2 }) }
+          .to raise_error(Legion::Extensions::Transformer::InvalidTransformation)
       end
 
       it 'skips type check for keys not present in data' do

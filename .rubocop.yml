@@ -1,26 +1,16 @@
 inherit_gem:
   rubocop-legion: config/lex.yml
 
-# data_required? true but uses legion-data tables (no own migrations directory)
-Legion/Extension/DataRequiredWithoutMigrations:
-  Enabled: false
-
-# Private helpers and non-runner methods return non-Hash values by design
+# The current cop flags Hash-valued early returns (outcome/stopped) as non-Hash.
+# Both runner entry points retain native Hash return contracts in the full suite.
 Legion/Extension/RunnerReturnHash:
   Enabled: false
 
-# Methods legitimately need many named parameters for transformation flexibility
+# Preserve documented named keywords without weakening positional API limits.
 Metrics/ParameterLists:
-  Enabled: false
+  CountKeywordArgs: false
 
-# Class instance variables are used for lazy initialization patterns by design
-ThreadSafety/ClassInstanceVariable:
-  Enabled: false
-
-# Client and engine classes use Legion::JSON directly; helper mixin not included
-Legion/HelperMigration/DirectJson:
-  Enabled: false
-
-# Engine classes call Legion::LLM directly; helper mixin not included
+# LLM is an optional runtime. Its canonical chat/structured contracts are used
+# directly; an unverified helper/floor substitution would break standalone use.
 Legion/HelperMigration/DirectLlm:
   Enabled: false

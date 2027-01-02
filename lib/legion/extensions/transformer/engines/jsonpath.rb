@@ -1,21 +1,24 @@
 # frozen_string_literal: true
 
-require_relative 'base'
+require 'legion/extensions/transformer/engines/base'
 
 module Legion
   module Extensions
     module Transformer
       module Engines
-        class Jsonpath < Base
+        class Jsonpath < Legion::Extensions::Transformer::Engines::Base
           def name
             :jsonpath
           end
 
-          def render(expression, payload, **_opts)
-            extract(expression, payload)
-          end
+          def render(*args, **options)
+            unless args.size == 2 || (args.empty? && options.key?(:template) && options.key?(:payload))
+              raise ArgumentError, 'provide the template and payload together'
+            end
 
-          private
+            template, payload = args.empty? ? options.values_at(:template, :payload) : args
+            extract(template, payload)
+          end
 
           def extract(path, data)
             path = path.delete_prefix('$.') if path.start_with?('$.')
